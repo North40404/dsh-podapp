@@ -923,6 +923,15 @@ function attachmentNodes(attachments, persist = true) {
     card.addEventListener('click', (event) => {
       if (card.dataset.saved === '1') return
       event.preventDefault()
+      // 安卓 WebView 不处理下载：必须交给壳层的系统下载管理器，
+      // 否则点 apk/zip 这类"无法显示"的类型毫无反应（txt 只是被 WebView 内联打开，看着像正常）。
+      const native = nativeFs()
+      if (native?.downloadFile) {
+        native.downloadFile(url, attachment.name ?? 'file', attachment.mime ?? '')
+        card.dataset.saved = '1'
+        setStatus(`已开始下载：${attachment.name ?? 'file'}（在系统下载里查看）`)
+        return
+      }
       void (async () => {
         const localUrl = await resolveFileUrl(attachment.id, attachment, true)
         card.dataset.saved = '1'
@@ -932,6 +941,7 @@ function attachmentNodes(attachments, persist = true) {
         link.remove()
       })()
     })
+    return card
   })
 }
 

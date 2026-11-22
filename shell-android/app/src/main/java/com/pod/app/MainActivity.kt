@@ -2,6 +2,7 @@ package com.pod.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,6 +11,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
@@ -209,6 +211,29 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun notify(title: String, body: String) {
             postNotification(title, body)
+        }
+
+        /**
+         * 交给系统下载管理器。
+         *
+         * WebView 自己不处理下载：遇到无法显示的类型（apk、zip、pdf…）点击后什么都不做，
+         * 而且 <a download> 在 WebView 里也不会触发保存。必须由宿主接住（DownloadManager）。
+         */
+        @JavascriptInterface
+        fun downloadFile(url: String, name: String, mime: String) {
+            val safeName = name
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .ifBlank { "pod-download" }
+            val request = DownloadManager.Request(Uri.parse(url))
+                .setTitle(safeName)
+                .setDescription("来自 Pod")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
+            // octet-stream 没有意义，交给系统按扩展名判断
+            if (mime.isNotBlank() && mime != "application/octet-stream") request.setMimeType(mime)
+            runCatching {
+                getSystemService(DownloadManager::class.java).enqueue(request)
+            }
         }
     }
 

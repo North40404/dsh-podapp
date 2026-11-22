@@ -81,20 +81,28 @@ shell-android/
 
 ```powershell
 cd shell-android
-# 1. 同步界面（build-apk.mjs 会自动做，也可手动复制 ../web 到 assets/web）
-# 2. 构建
+
+# 准备三样环境（路径换成你自己的）
+$env:JAVA_HOME   = "C:\Java\jdk-21"            # JDK 17+
+$env:ANDROID_HOME = "C:\Android\sdk"           # SDK：platform-tools / platforms;android-34 / build-tools;34.0.0
+$env:GRADLE_BIN  = "C:\Gradle\gradle-8.7\bin\gradle.bat"   # 可选，缺省从 PATH 找 gradle
+
+# 构建（脚本会先把 ../web 同步进 assets/web）
 node build-apk.mjs
-# 3. 安装
+
+# 安装
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-环境要求：
+**脚本不写死任何本机路径**：它读 `JAVA_HOME` / `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）/ `GRADLE_BIN`，
+缺哪个会直接告诉你缺什么、怎么设。
 
-| 项 | 位置 |
+| 项 | 要求 |
 |---|---|
-| JDK | 21（`C:\Program Files\Microsoft\jdk-21.0.10.7-hotspot`） |
-| Android SDK | `<目录>\android-sdk`（platform-tools / platforms;android-34 / build-tools;34.0.0） |
-| Gradle | `<目录>\gradle\gradle-8.7` |
+| JDK | 17 或更高（本项目用 21 验证） |
+| Android SDK | platform-tools、platforms;android-34、build-tools;34.0.0 |
+| Gradle | 8.x（本项目用 8.7） |
+| 发布签名 | 可选；配置 `keystore.properties` 后 `gradle assembleRelease` 出签名包，没配置也能构建未签名包 |
 
 ## 测试连接（重要）
 

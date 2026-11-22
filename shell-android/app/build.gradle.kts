@@ -1,7 +1,17 @@
+import java.util.Properties as JavaProperties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// 发布签名：keystore.properties 不进仓库（见 .gitignore）。
+// 文件不在时就跳过签名，assembleRelease 仍可产出**未签名**包，方便别人构建。
+val keystoreProps = JavaProperties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val hasReleaseSigning = keystoreProps.getProperty("storeFile") != null
 
 android {
     namespace = "com.pod.app"
@@ -15,9 +25,22 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            // 有签名配置才启用，否则产出未签名包
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
 

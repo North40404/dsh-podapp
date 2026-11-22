@@ -1,8 +1,6 @@
-# 依赖
+﻿# 依赖
 node_modules/
 package-lock.json
-
-# 网页端：无构建产物（纯 ES modules）
 
 # Windows 壳：Electron 打包输出与下载的运行时
 shell-windows/dist/
@@ -16,9 +14,14 @@ shell-android/app/build/
 shell-android/build/
 shell-android/local.properties
 shell-android/build.log
+shell-android/keystore.properties
 
-# 安卓：构建时由 ../web 生成的副本（不提交，收尾时生成）
+# 安卓：构建时由 ../web 生成的副本（不提交）
 shell-android/app/src/main/assets/web/
+
+# 签名文件（绝不提交）
+*.jks
+*.keystore
 
 # 运行期产物
 *.log
@@ -29,8 +32,7 @@ shell-android/app/src/main/assets/web/
 .DS_Store
 Thumbs.db
 
-# �༭��/�ֹ�����
+# 手工备份
 *.bak
 *.bak2
 *.orig
-

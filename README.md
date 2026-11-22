@@ -70,6 +70,19 @@ window.PodShell（安卓 JS 桥） → /local/*（桌面内部 HTTP） → Index
 - 安卓文件库在 `Android/data/com.pod.app/files`，卸载即清
 - 依赖系统 WebView ≥ 88
 
+## 为什么仓库里没有 APK
+
+**刻意的。** 安卓安装包是构建产物，不进源码仓库：
+
+- `shell-android/app/build/` 已被 `.gitignore` 排除
+- 二进制一旦进 git，会永久留在历史里，仓库越来越重，且每次发版都多一份几 MB 的 diff
+- 发布方式应当是 **GitHub Releases**：把 `app-release.apk` 作为附件挂到对应 tag 下
+
+自己构建：`cd shell-android && node build-apk.mjs`（需要 JDK + Android SDK + Gradle，见 `shell-android/README.md`）。
+
+签名说明：仓库里**没有** keystore（也不该有）。没有签名配置时 `assembleRelease` 仍可产出未签名包；
+要出可安装的签名包，需自备 keystore 并写 `shell-android/keystore.properties`（该文件已被 gitignore）。
+
 ## 文档导航
 
 | 文档 | 内容 | 谁该读 |

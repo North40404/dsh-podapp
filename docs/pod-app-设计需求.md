@@ -25,7 +25,7 @@
 | 端 | 壳 | 关键能力 |
 |---|---|---|
 | Windows | **Electron** | 托盘常驻、原生通知、开机自启、窗口记忆 |
-| Android | **Capacitor** | WebView、前台服务（可选）、本地通知 |
+| Android | **系统 WebView + 自写壳** | WebViewAssetLoader、JS 桥（文件/下载/通知）、前台服务（可选） |
 
 - **不做 iOS**（按需求方确认）
 - 两端共用同一份 Web UI，**随安装包分发**
@@ -37,7 +37,7 @@
 
 ```
 ┌──────────────────────────────────────────┐
-│ 壳层 shell（Electron / Capacitor）        │
+│ 壳层 shell（Electron / Android WebView）  │
 │  · 窗口、托盘、启动                     │
 │  · 原生通知                             │
 │  · 凭证安全存储                          │

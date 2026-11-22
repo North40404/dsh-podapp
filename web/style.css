@@ -1,0 +1,748 @@
+:root {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --text: #1f2329;
+  --muted: #8a9099;
+  --line: #e5e7eb;
+  --accent: #3b82f6;
+  --danger: #dc2626;
+  --bubble-me: #3b82f6;
+  --bubble-them: #ffffff;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  background: var(--panel);
+}
+
+/* ── 顶栏：头像常驻左上 ─────────────────────────────── */
+#topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+}
+
+#title {
+  font-weight: 600;
+  flex: 1;
+}
+
+.conn {
+  font-size: 12px;
+  color: var(--muted);
+}
+.conn.online {
+  color: #16a34a;
+}
+.conn.offline {
+  color: var(--danger);
+}
+
+/* ── 内容区 ────────────────────────────────────────── */
+#view {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 0;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.row:hover {
+  background: #fafbfc;
+}
+
+.row .avatar {
+  width: 40px;
+  height: 40px;
+  cursor: inherit;
+}
+
+.row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.row-title {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.row-sub {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.section {
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.label {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.hint {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+input[type="text"],
+input[type="password"],
+textarea,
+select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  background: #fff;
+  color: var(--text);
+}
+
+textarea {
+  min-height: 80px;
+  resize: vertical;
+}
+
+button.btn {
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+button.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+button.btn.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+button.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.status {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 6px;
+  min-height: 18px;
+}
+
+/* ── 对话页 ────────────────────────────────────────── */
+.chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.chat-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bubble {
+  max-width: 78%;
+  padding: 8px 12px;
+  border-radius: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bubble.me {
+  align-self: flex-end;
+  background: var(--bubble-me);
+  color: #fff;
+  border-bottom-right-radius: 4px;
+}
+
+.bubble.them {
+  align-self: flex-start;
+  background: var(--bubble-them);
+  border: 1px solid var(--line);
+  border-bottom-left-radius: 4px;
+}
+
+.bubble.system {
+  align-self: center;
+  background: #f1f3f5;
+  color: var(--muted);
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.typing {
+  align-self: flex-start;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 2px 6px;
+}
+
+.chat-input {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  align-items: flex-end;
+}
+
+.chat-input textarea {
+  min-height: 40px;
+  max-height: 120px;
+}
+
+/* 发送按钮：不换行、固定高度，和输入框底部对齐——
+   否则"发送"两字会折行，把按钮撑成一条竖柱 */
+.chat-input .send {
+  flex: none;
+  height: 40px;
+  padding: 0 16px;
+  white-space: nowrap;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.chat-input .send:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ── 底栏 ──────────────────────────────────────────── */
+#tabs {
+  flex: none;
+  display: flex;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.tab {
+  flex: 1;
+  padding: 10px 0 12px;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.tab.active {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.empty {
+  padding: 40px 16px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.back {
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.moment {
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.moment-time {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.moment-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── 附件 ──────────────────────────────────────────── */
+.file-picker {
+  display: none;
+}
+
+.chat-input .attach {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 20px;
+  line-height: 1;
+  color: #4b5563;
+  cursor: pointer;
+}
+
+.chat-input .attach:hover {
+  background: #f3f4f6;
+}
+
+.attach-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.attach-image img {
+  max-width: 220px;
+  max-height: 220px;
+  border-radius: 8px;
+  display: block;
+}
+
+.attach-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  text-decoration: none;
+  /* 卡片是白底，不能继承气泡的白色文字（蓝气泡里会变成白字白底，看不见文件名） */
+  color: #111827;
+  min-width: 180px;
+}
+
+.attach-icon {
+  font-size: 18px;
+}
+
+.attach-main {
+  min-width: 0;
+}
+
+.attach-name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.attach-size {
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.pending-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+
+.pending-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #eef2ff;
+  font-size: 12px;
+}
+
+.pending-remove {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  color: #6b7280;
+}
+.chat-status {
+  flex: none;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: #b45309;
+  background: #fffbeb;
+  border-top: 1px solid #fde68a;
+}
+/* ── 返回按钮与气泡头像 ───────────────────────────── */
+.back {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-right: 4px;
+  border: none;
+  background: transparent;
+  font-size: 22px;
+  line-height: 1;
+  color: #4b5563;
+  cursor: pointer;
+}
+
+.back[hidden] {
+  display: none;
+}
+
+.mini-avatar {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #dbeafe;
+  color: #1e40af;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.mini-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.mini-avatar.top {
+  width: 28px;
+  height: 28px;
+  font-size: 13px;
+}
+
+.msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.msg-row.mine {
+  flex-direction: row-reverse;
+}
+
+.msg-row .bubble {
+  max-width: 78%;
+}
+
+/* ── 资料页 ───────────────────────────────────────── */
+.avatar-hit {
+  cursor: pointer;
+}
+
+.profile-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0 12px;
+}
+
+.profile-avatar {
+  cursor: pointer;
+}
+
+.mini-avatar.big {
+  width: 64px;
+  height: 64px;
+  font-size: 24px;
+}
+
+.profile-name {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.profile-meta {
+  min-width: 0;
+}
+
+/* 头像在 flex 行里会被压扁，必须锁死宽高 */
+.msg-row .mini-avatar,
+.mini-avatar.bubble {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 50%;
+  aspect-ratio: 1 / 1;
+}
+
+.mini-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+}
+
+/* ── 头像裁剪 ─────────────────────────────────────── */
+.crop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: #111;
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+}
+
+.crop-title {
+  font-size: 15px;
+}
+
+.crop-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #000;
+  touch-action: none;
+  cursor: grab;
+}
+
+.crop-stage:active {
+  cursor: grabbing;
+}
+
+.crop-image {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.crop-hint {
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.crop-zoom {
+  width: 70%;
+  accent-color: #3b82f6;
+}
+
+.crop-actions {
+  display: flex;
+  gap: 12px;
+}
+
+/* 头像图片必须铺满圆：用绝对定位兜底，避免 flex 收缩导致留白 */
+.mini-avatar {
+  position: relative;
+}
+
+.mini-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+.mini-avatar.row {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  font-size: 16px;
+}
+
+/* 顶栏按钮里有头像图片时：去掉蓝底，让图片自己撑满圆形 */
+#avatar.has-image {
+  background: transparent;
+  padding: 0;
+  overflow: hidden;
+}
+
+#avatar.has-image .mini-avatar.top {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: transparent;
+  font-size: 0;
+}
+/* ── 设置分类与背景 ───────────────────────────────── */
+.chev {
+  color: #9ca3af;
+  font-size: 20px;
+  flex: none;
+}
+
+.swatches {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+
+.swatch {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+}
+
+/* 聊天背景只作用于消息区，输入栏与顶栏保持原色 */
+.chat-list {
+  background-color: var(--chat-bg-color, transparent);
+  background-image: var(--chat-bg, none);
+  background-size: var(--chat-bg-size, auto);
+  background-position: center;
+  background-repeat: var(--chat-bg-repeat, no-repeat);
+}
+
+/* 聊天页不要 #view 的上下内边距，否则背景与顶栏之间露白 */
+#view.no-pad {
+  padding: 0;
+}
+
+/* ── 表情面板 ─────────────────────────────────────── */
+.sticker-panel {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  max-height: 180px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
+.sticker-cell {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  overflow: hidden;
+  cursor: pointer;
+  background: #f3f4f6;
+}
+
+.sticker-cell img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.sticker-add {
+  width: 44px;
+  height: 44px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+  color: #64748b;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.crop-stage.round {
+  border-radius: 50%;
+}
+
+.num-input {
+  width: 88px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+}
+
+/* 聊天工具栏：按钮单独一行，输入框可以占满宽度 */
+.chat-toolbar {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 6px 12px 10px;
+  background: #fff;
+}
+
+.chat-toolbar .attach {
+  width: 40px;
+  height: 36px;
+}
+
+/* 表情面板顶部提示：常驻一行小字 */
+.sticker-tip {
+  flex: 0 0 100%;
+  font-size: 11px;
+  color: #9ca3af;
+  padding: 0 2px 4px;
+}

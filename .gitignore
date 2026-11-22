@@ -1,0 +1,36 @@
+# 依赖
+node_modules/
+package-lock.json
+
+# 网页端：无构建产物（纯 ES modules）
+
+# Windows 壳：Electron 打包输出与下载的运行时
+shell-windows/dist/
+shell-windows/web/
+shell-windows/boot.log
+
+# 安卓壳：Gradle 与构建产物
+.gradle/
+build/
+shell-android/app/build/
+shell-android/build/
+shell-android/local.properties
+shell-android/build.log
+
+# 安卓：构建时由 ../web 生成的副本（不提交，收尾时生成）
+shell-android/app/src/main/assets/web/
+
+# 运行期产物
+*.log
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# �༭��/�ֹ�����
+*.bak
+*.bak2
+*.orig
+

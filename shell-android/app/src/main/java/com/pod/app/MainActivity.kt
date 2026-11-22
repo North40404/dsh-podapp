@@ -1,0 +1,258 @@
+package com.pod.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Base64
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.webkit.WebViewAssetLoader
+
+/**
+ * Pod Android shell.
+ *
+ * Three responsibilities, same as the desktop shell:
+ *  1. Load the bundled UI from assets/web
+ *  2. Provide the local file library through a JS bridge (PodShell)
+ *  3. Provide native notifications
+ *
+ * Also implements onShowFileChooser: WebView has NO default file picker,
+ * so every <input type="file"> is dead until the host app handles it.
+ */
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var webView: WebView
+    private lateinit var files: FileStore
+    private lateinit var assetLoader: WebViewAssetLoader
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    /** 点通知后待执行的跳转：等页面加载完再切到对话页 */
+    private var pendingOpenChat = false
+
+    /**
+     * 按网页的 accept 构造选择器。
+     *
+     * 为什么不用 params.createIntent()：本机（vivo）上它忽略 accept，
+     * 结果点"选图片"和"选文件"弹出的是同一个界面。这里自己映射 MIME。
+     */
+    @Suppress("DEPRECATION")
+    private fun buildPickerIntent(params: WebChromeClient.FileChooserParams?): Intent {
+        val accept = params?.acceptTypes?.firstOrNull { it.isNotBlank() } ?: ""
+        val mime = when {
+            accept.isEmpty() -> "*/*"
+            accept.contains("image") -> "image/*"
+            accept.contains("video") -> "video/*"
+            accept.contains("audio") -> "audio/*"
+            else -> "*/*"
+        }
+        val multiple = params?.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+        return Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = mime
+            addCategory(Intent.CATEGORY_OPENABLE)
+            if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+    }
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        files = FileStore(this)
+        createNotificationChannel()
+
+        assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
+        webView = WebView(this)
+        setContentView(webView)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            allowFileAccess = false
+            mediaPlaybackRequiresUserGesture = false
+            // 页面来自 https://appassets...，桥接是 http://（公网 IP 不在"安全来源"豁免名单里），
+            // 不放开混合内容的话，所有请求都会被静默拦截，表现为"已配对但连不上"。
+            mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        }
+
+        webView.addJavascriptInterface(Bridge(), "PodShell")
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: FileChooserParams?,
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = callback
+                return try {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(buildPickerIntent(params), REQUEST_PICK)
+                    true
+                } catch (error: Exception) {
+                    fileCallback = null
+                    false
+                }
+            }
+        }
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: android.webkit.WebResourceRequest,
+            ) = assetLoader.shouldInterceptRequest(request.url)
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                flushPendingOpenChat()
+            }
+        }
+
+        pendingOpenChat = intent?.getBooleanExtra(EXTRA_OPEN_CHAT, false) == true
+        webView.loadUrl("https://appassets.androidplatform.net/assets/web/index.html")
+        requestNotificationPermission()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        // App 已在运行：不走 onCreate，这里直接处理跳转
+        if (intent?.getBooleanExtra(EXTRA_OPEN_CHAT, false) == true) {
+            pendingOpenChat = true
+            flushPendingOpenChat()
+        }
+    }
+
+    /** 页面就绪后再执行跳转；否则 evaluateJavascript 会打到还没初始化的页面。 */
+    private fun flushPendingOpenChat() {
+        if (!pendingOpenChat) return
+        pendingOpenChat = false
+        webView.postDelayed({
+            webView.evaluateJavascript(
+                "window.__podOpenChat && window.__podOpenChat()",
+                null,
+            )
+        }, 200)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != REQUEST_PICK) {
+            super.onActivityResult(requestCode, resultCode, data)
+            return
+        }
+        val callback = fileCallback
+        fileCallback = null
+        if (callback == null) return
+        if (resultCode != RESULT_OK) {
+            callback.onReceiveValue(null)
+            return
+        }
+        // 多选时结果在 clipData 里，单选在 data 里
+        val clip = data?.clipData
+        val result: Array<Uri>? = when {
+            clip != null && clip.itemCount > 0 -> Array(clip.itemCount) { clip.getItemAt(it).uri }
+            data?.data != null -> arrayOf(data.data!!)
+            else -> null
+        }
+        callback.onReceiveValue(result)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+    }
+
+    /** Exposed to the web UI as window.PodShell. */
+    inner class Bridge {
+
+        @JavascriptInterface
+        fun filesDir(): String = files.dirPath()
+
+        @JavascriptInterface
+        fun saveFile(id: String, name: String, mime: String, base64: String): Int =
+            runCatching {
+                files.save(id, name, mime, Base64.decode(base64, Base64.DEFAULT))
+            }.getOrElse { -1 }
+
+        @JavascriptInterface
+        fun readFile(id: String): String = runCatching {
+            val data = files.read(id)
+            if (data == null) {
+                "{\"ok\":false}"
+            } else {
+                val meta = files.meta(id) ?: "{}"
+                val name = Regex("\"name\"\\s*:\\s*\"([^\"]*)\"").find(meta)?.groupValues?.get(1) ?: ""
+                val mime = Regex("\"mime\"\\s*:\\s*\"([^\"]*)\"").find(meta)?.groupValues?.get(1)
+                    ?: "application/octet-stream"
+                val encoded = Base64.encodeToString(data, Base64.NO_WRAP)
+                "{\"ok\":true,\"name\":\"$name\",\"mime\":\"$mime\",\"data\":\"$encoded\"}"
+            }
+        }.getOrElse { "{\"ok\":false}" }
+
+        @JavascriptInterface
+        fun listFiles(): String = runCatching { files.list() }.getOrElse { "[]" }
+
+        @JavascriptInterface
+        fun clearFiles() {
+            runCatching { files.clear() }
+        }
+
+        @JavascriptInterface
+        fun notify(title: String, body: String) {
+            postNotification(title, body)
+        }
+    }
+
+    private fun postNotification(title: String, body: String) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val intent = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java).apply {
+                putExtra(EXTRA_OPEN_CHAT, true)
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setContentIntent(intent)
+            .build()
+        runCatching { NotificationManagerCompat.from(this).notify(1, notification) }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Pod", NotificationManager.IMPORTANCE_HIGH),
+        )
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "pod"
+        private const val REQUEST_PICK = 1001
+        private const val EXTRA_OPEN_CHAT = "open_chat"
+    }
+}

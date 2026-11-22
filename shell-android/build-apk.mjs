@@ -1,0 +1,63 @@
+// 构建安卓 APK：同步界面 → 调 Gradle 打包 → 输出路径。
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const WEB_SRC = path.join(HERE, '..', 'web')
+const WEB_DEST = path.join(HERE, 'app', 'src', 'main', 'assets', 'web')
+const GRADLE = 'D:\\Tool\\gradle\\gradle-8.7\\bin\\gradle.bat'
+const ANDROID_HOME = 'D:\\Tool\\android-sdk'
+const JAVA_HOME = 'C:\\Program Files\\Microsoft\\jdk-21.0.10.7-hotspot'
+
+// 1. 同步界面（每次覆盖，避免打进旧副本——桌面壳踩过这个坑）
+if (!fs.existsSync(path.join(WEB_SRC, 'index.html'))) {
+  console.error(`找不到界面源码：${WEB_SRC}`)
+  process.exit(1)
+}
+fs.rmSync(WEB_DEST, { recursive: true, force: true })
+fs.mkdirSync(WEB_DEST, { recursive: true })
+fs.cpSync(WEB_SRC, WEB_DEST, { recursive: true })
+console.log(`界面已同步 → ${WEB_DEST}`)
+
+// 2. 环境检查
+for (const [name, value] of [['Gradle', GRADLE], ['Android SDK', ANDROID_HOME], ['JDK', JAVA_HOME]]) {
+  if (!fs.existsSync(value)) {
+    console.error(`缺少 ${name}：${value}`)
+    process.exit(1)
+  }
+}
+
+// 3. 打包
+console.log('开始构建（首次会下载 AndroidX 依赖，较慢）…')
+const log = []
+try {
+  execFileSync(
+    GRADLE,
+    ['assembleDebug', '--no-daemon', '--console=plain'],
+    {
+      cwd: HERE,
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        ANDROID_HOME,
+        ANDROID_SDK_ROOT: ANDROID_HOME,
+        JAVA_HOME,
+      },
+    },
+  )
+} catch (error) {
+  log.push(String(error?.message ?? error))
+  console.error('构建失败：', log.join('\n'))
+  process.exit(1)
+}
+
+const apk = path.join(HERE, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
+if (!fs.existsSync(apk)) {
+  console.error(`构建完成但没找到 APK：${apk}`)
+  process.exit(1)
+}
+const size = (fs.statSync(apk).size / 1024 / 1024).toFixed(1)
+console.log(`\n完成：${apk}（${size} MB）`)
+console.log(`安装：adb install -r "${apk}"`)

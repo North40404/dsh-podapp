@@ -956,10 +956,11 @@ async function connect() {
     //
     // V2：since 必须是 {chatId: 0} 的映射——数字 0 会被桥接当成"旧客户端"，
     // 只回主对话（private）的缓冲，自己对话的历史就永远补不回来。
-    const currentChatId = activeContact()?.chatId ?? ''
-    const since = encodeURIComponent(
-      JSON.stringify(currentChatId ? { [currentChatId]: 0 } : {}),
-    )
+    // 补拉**所有联系人**最近 50 条：只补当前对话的话，
+    // 断线几秒里别的联系人收到的消息就再也补不回来了（表现为"晚点才突然出现"）。
+    const sinceMap = {}
+    for (const contact of state.contacts) sinceMap[contact.chatId] = 0
+    const since = encodeURIComponent(JSON.stringify(sinceMap))
     const res = await fetch(`${state.server}/events?since=${since}`, {
       headers: { authorization: `Bearer ${state.token}` },
       signal: controller.signal,
@@ -1092,12 +1093,17 @@ function render() {
   const inChat = state.view === 'chat'
   el.view.classList.toggle('no-pad', inChat)
   if (el.back) el.back.hidden = !inChat
-  el.title.textContent = inChat ? state.profile.agentName || 'agent' : TAB_TITLE[state.tab] ?? 'Pod'
+  // 聊天页顶栏代表"这个对话"：名字/头像必须取当前联系人，不能用全局 profile.agent*
+  // （否则切到第二个联系人时，顶栏还挂着第一个的）
+  const headerContact = activeContact()
+  el.title.textContent = inChat
+    ? headerContact?.name || 'agent'
+    : TAB_TITLE[state.tab] ?? 'Pod'
   if (el.avatar) {
-    const avatarSrc = inChat ? state.profile.agentAvatar : state.profile.myAvatar
+    const avatarSrc = inChat ? headerContact?.avatar || '' : state.profile.myAvatar
     el.avatar.textContent = ''
     if (inChat) {
-      el.avatar.append(avatarNode(state.profile.agentAvatar, state.profile.agentName || 'agent', 'top'))
+      el.avatar.append(avatarNode(headerContact?.avatar || '', headerContact?.name || 'agent', 'top'))
     } else {
       el.avatar.append(avatarNode(state.profile.myAvatar, state.profile.myName || 'P', 'top'))
     }
@@ -2172,7 +2178,7 @@ function renderSettingsAppearance() {
     ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, 'agent 资料'),
-      makeNode('div', { class: 'hint' }, `${state.profile.agentName || 'agent'}（仅本机显示）`),
+      makeNode('div', { class: 'hint' }, `${activeContact()?.name || 'agent'}（仅本机显示；每个联系人各自一份）`),
       makeNode('div', { class: 'actions' },
         makeNode('button', {
           class: 'btn',
@@ -2636,7 +2642,7 @@ function renderSettings() {
       makeNode('div', { class: 'label' }, '本地存储'),
       makeNode('div', { class: 'hint' }, '分三个区，互不影响：'),
 
-      makeNode('div', { class: 'hint' }, `· 资料：昵称、头像、聊天背景（${state.profile.myName || '我'} / ${state.profile.agentName || 'agent'}）`),
+      makeNode('div', { class: 'hint' }, `· 资料：我的昵称头像 + ${state.contacts.length} 个联系人各自的昵称头像`),
       makeNode('div', { class: 'hint' }, '· 文件库：收发过的文件原件（清缓存不会删）'),
       makeNode('div', { class: 'hint' }, `· 缓存：消息 ${allMessagesCount()} 条、动态 ${state.notes.length} 条`),
 

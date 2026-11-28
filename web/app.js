@@ -12,7 +12,8 @@
 /**
  * 存储键。
  *
- * 消息与 seq 按会话隔离：现在的会话 id 固定为 'private'，
+ * 消息与 seq 按会话隔离：现阶段只有一个联系人，缓存键里的 "private" 只是历史遗留的槽位名
+ * （V2 的协议层已经不再使用 private，这里仅用于本地存储键，避免旧缓存失效）。
  * 将来有多 agent / 群聊时，每个会话一套消息与水位，互不干扰。
  */
 const DEFAULT_CHAT = 'private'
@@ -60,7 +61,11 @@ const state = {
     myAvatar: '',
     agentAvatar: '',
     background: '',
+    /** 这个联系人的 chatId：8 位数字，本地生成，桥接设置页要填同一个值 */
+    agentChatId: '',
   },
+  /** 桥接返回的已登记 chatId 列表（welcome.chats），用于显示"是否已配对" */
+  serverChats: null,
   /** 已上传、等待随下一条消息发出的附件 */
   pending: [],
   /** 上传中提示 */
@@ -79,6 +84,8 @@ const state = {
   /** 表情面板是否展开 */
   stickerPanel: false,
   stream: null,
+  /** 诊断计数：收到多少 SSE 帧、应用了多少条消息、最后一条帧的时间 */
+  debug: { frames: 0, msgs: 0, applied: 0, filtered: 0, lastFrameAt: 0, lastError: '' },
 }
 
 const el = {
@@ -550,6 +557,55 @@ async function sendSticker(sticker) {
 }
 
 // ── 持久化 ────────────────────────────────────────────
+/**
+ * 当前联系人（agent）的 chatId。
+ *
+ * 8 位数字，**本地生成**：桥接设置页要把同一个值填到对应会话那一行。
+ * 缺失或不是 8 位（例如旧版存的是 private）时生成一个新的并落盘。
+ */
+function ensureAgentChatId() {
+  const current = String(state.profile.agentChatId ?? '').trim()
+  if (/^\d{8}$/.test(current)) return current
+  let next = ''
+  do {
+    next = String(Math.floor(10000000 + Math.random() * 90000000))
+  } while (next === current)
+
+  // 旧版升级：v0.1.0 的本地消息没有 chatId（协议 v1 固定 'private'）。
+  // 不认领的话，新版按 chatId 过滤会把它们全部藏起来——用户看到的就是"聊天记录没了"。
+  let adopted = 0
+  state.messages = state.messages.map((item) => {
+    const tag = String(item?.chatId ?? '')
+    if (tag === '' || tag === 'private') {
+      adopted += 1
+      return { ...item, chatId: next }
+    }
+    return item
+  })
+
+  state.profile = { ...state.profile, agentChatId: next }
+  write('pod.profile', JSON.stringify(state.profile))
+  if (adopted > 0) {
+    try {
+      persistMessages()
+    } catch {
+      // 缓存写不进去也不影响本次运行
+    }
+  }
+  return next
+}
+
+/** 消息是否属于当前联系人：只看 chatId 是否等于自己的。 */
+function belongsToMe(message) {
+  return String(message?.chatId ?? '') === ensureAgentChatId()
+}
+
+/** 这个 chatId 是否已经在桥接设置里登记（welcome.chats 为 null 时表示旧桥接，视为已登记）。 */
+function chatRegistered() {
+  if (!Array.isArray(state.serverChats)) return true
+  return state.serverChats.includes(ensureAgentChatId())
+}
+
 function persistMessages() {
   if (state.messages.length > MAX_LOCAL_MESSAGES) {
     state.messages = state.messages.slice(-MAX_LOCAL_MESSAGES)
@@ -602,7 +658,7 @@ async function pair(code) {
 async function sendText(text, attachments = []) {
   if (!state.token) throw new Error('尚未配对')
   const clientMsgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const payload = { clientMsgId, text }
+  const payload = { clientMsgId, chatId: ensureAgentChatId(), text }
   if (attachments.length > 0) payload.attachments = attachments.map((item) => ({ id: item.id }))
   const res = await fetch(`${state.server}/send`, {
     method: 'POST',
@@ -637,23 +693,42 @@ function clearTyping() {
 
 function applyMessage(message) {
   if (!message || typeof message.seq !== 'number') return
+  state.debug.msgs += 1
+  // V2：只收属于当前联系人的消息（chatId 必须等于自己的）
+  if (!belongsToMe(message)) {
+    state.debug.filtered += 1
+    return
+  }
   // 去重键不能只看 seq：桥接重启后编号会重来，新旧消息的 seq 可能撞车，
   // 那样新消息会被当成"已收到"全部丢掉（真机上就是这个现象：一条都收不到）。
-  // 加上时间戳与开头文本，旧消息不会再有相同组合。
+  // 加上 chatId/时间戳/开头文本，旧消息不会再有相同组合。
   const dedupeKey = (item) =>
-    `${item.seq}|${item.at ?? 0}|${String(item.text ?? '').slice(0, 40)}`
+    `${item.chatId ?? ''}|${item.seq}|${item.at ?? 0}|${String(item.text ?? '').slice(0, 40)}`
   const key = dedupeKey(message)
   if (state.messages.some((item) => dedupeKey(item) === key)) return
   state.messages.push(message)
-  state.messages.sort((a, b) => a.seq - b.seq)
+  state.debug.applied += 1
+  // 排序：**先按时间**，seq 只做同一毫秒的兜底。
+  // 不能只按 seq——不同对话各有自己的数轴（private 到过 700 多，自己的才 20 几），
+  // 混在一起排会把旧对话的消息插到中间，表现为"新消息显示在错误的位置"。
+  state.messages.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.seq - b.seq)
   if (message.seq > state.seq) state.seq = message.seq
 
   if (message.role === 'agent') {
     clearTyping()
     notify(message.text)
   }
-  persistMessages()
-  render()
+  // 本地缓存写失败（配额/隐私模式）不能连累渲染：先画出来，再报告错误
+  try {
+    persistMessages()
+  } catch (error) {
+    state.debug.lastError = `persist: ${error?.message ?? error}`
+  }
+  try {
+    render()
+  } catch (error) {
+    state.debug.lastError = `render: ${error?.message ?? error}`
+  }
 }
 
 function notify(text) {
@@ -697,10 +772,14 @@ async function connect() {
   const controller = new AbortController()
   state.stream = controller
   try {
-    // 总是从 0 补拉最近 50 条：桥接重启会让编号变化，
+    // 总是从 0 补拉**自己这个对话**最近 50 条：桥接重启会让编号变化，
     // 只要两端 seq 有偏差，用 since=水位 就一条都拉不到（真机撞过）。
-    // 重复拉一点无妨，applyMessage 会按 seq 去重。
-    const res = await fetch(`${state.server}/events?since=0`, {
+    // 重复拉一点无妨，applyMessage 会去重。
+    //
+    // V2：since 必须是 {chatId: 0} 的映射——数字 0 会被桥接当成"旧客户端"，
+    // 只回主对话（private）的缓冲，自己对话的历史就永远补不回来。
+    const since = encodeURIComponent(JSON.stringify({ [ensureAgentChatId()]: 0 }))
+    const res = await fetch(`${state.server}/events?since=${since}`, {
       headers: { authorization: `Bearer ${state.token}` },
       signal: controller.signal,
     })
@@ -749,11 +828,36 @@ function handleSseBlock(block) {
     } catch {
       continue
     }
+    state.debug.frames += 1
+    state.debug.lastFrameAt = Date.now()
     if (frame.type === 'welcome') {
       setConn('online')
-      // 服务端 seq 比本地小 = 桥接重启过（它的消息缓冲是内存的，已清零）。
-      // 这时必须把本地水位压回去，否则新消息（seq 从 1 重新计数）永远进不来。
-      if (Number.isFinite(frame.lastSeq) && frame.lastSeq < state.seq) {
+      const mine = ensureAgentChatId()
+      if (Array.isArray(frame.chats)) {
+        state.serverChats = frame.chats.map((row) => String(row.chatId))
+        // 新桥接：本地缓存里**不属于自己这个对话**的旧消息清掉。
+        // 典型场景：先绑过 private、后来删了它，残留消息会让列表顺序错乱。
+        const before = state.messages.length
+        state.messages = state.messages.filter(
+          (item) => String(item.chatId ?? '') === mine,
+        )
+        if (state.messages.length !== before) {
+          persistMessages()
+          state.status = `已清理 ${before - state.messages.length} 条其它对话的旧缓存`
+        }
+      }
+      if (!chatRegistered()) {
+        state.status = `这个 chatId（${mine}）还没在桥接设置里登记，消息发不出去`
+      }
+      // 重启判断只看**自己这个对话**的 seq（V2 每个 chatId 各自一条数轴）
+      const own = Array.isArray(frame.chats) ? frame.chats.find((row) => String(row.chatId) === mine) : null
+      const serverSeq = own ? Number(own.lastSeq) || 0 : Number(frame.lastSeq) || 0
+      // 只有"服务端确实有编号、而且比本地小"才是桥接重启/编号回退；
+      // serverSeq === 0 表示这个对话在桥接那边还没发过消息（例如刚配对新 chatId），
+      // 这时清空缓存会把升级前的历史一起删掉，只需要把本地水位归零。
+      if (Number.isFinite(serverSeq) && serverSeq === 0 && state.seq > 0) {
+        state.seq = 0
+      } else if (Number.isFinite(serverSeq) && serverSeq < state.seq) {
         // 服务端 seq 比本地小 = 桥接重启过，它的编号从 1 重新开始。
         // 本地缓存里同样有 1、2、3… 的旧消息，新消息会被当成"重复"丢掉，
         // 所以必须把本地缓存一起清掉，重新收。
@@ -1100,7 +1204,11 @@ function renderStickerPanel() {
 function renderChat() {
   const wrapper = makeNode('div', { class: 'chat' })
   const list = makeNode('div', { class: 'chat-list' })
-  for (const message of state.messages) {
+  // 只画属于当前联系人的消息：缓存里可能残留别的对话（例如删掉 private 之前的扇出副本），
+  // 它们在时间轴上会插错位置，所以渲染层再拦一道。
+  const mine = ensureAgentChatId()
+  const visible = state.messages.filter((item) => String(item.chatId ?? '') === mine)
+  for (const message of visible) {
     const cls =
       message.role === 'agent' ? 'bubble them' : message.role === 'user' ? 'bubble me' : 'bubble system'
     if (message.role === 'system') {
@@ -1124,7 +1232,7 @@ function renderChat() {
     }
   }
   if (state.typing) list.append(makeNode('div', { class: 'typing', text: '…' }))
-  if (state.messages.length === 0 && !state.typing) {
+  if (visible.length === 0 && !state.typing) {
     list.append(makeNode('div', { class: 'empty', text: '发一条试试' }))
   }
 
@@ -1185,10 +1293,17 @@ function renderChat() {
     makeNode('div', { class: 'chat-toolbar' }, stickerBtn, attachBtn, photoBtn),
   )
   el.view.append(wrapper)
-  requestAnimationFrame(() => {
+  // 滚到底：图片/头像加载完高度还会变，只滚一次会"停在半路"，
+  // 表现就是"新消息在下面但看不到"。
+  const scrollToBottom = () => {
     const chatList = el.view.querySelector('.chat-list')
     if (chatList) chatList.scrollTop = chatList.scrollHeight
-  })
+  }
+  requestAnimationFrame(scrollToBottom)
+  setTimeout(scrollToBottom, 120)
+  for (const image of el.view.querySelectorAll('.chat-list img')) {
+    image.addEventListener('load', scrollToBottom, { once: true })
+  }
 }
 
 async function submitDraft() {
@@ -1512,9 +1627,30 @@ function renderProfile() {
           makeNode(
             'div',
             { class: 'section' },
+            makeNode('div', { class: 'label' }, 'chatId'),
+            makeNode('div', { class: 'chatid' }, ensureAgentChatId()),
+            makeNode('div', { class: 'hint' },
+              '把这个 8 位数字填到桥接设置页对应的会话那一行（桥接不会自动知道它）。'),
+            makeNode('div', { class: 'actions' },
+              makeNode('button', {
+                class: 'btn',
+                onclick: () => {
+                  const value = ensureAgentChatId()
+                  const done = () => setStatus('已复制 chatId')
+                  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(value).then(done, done)
+                  else done()
+                },
+              }, '复制 chatId'),
+            ),
+          ),
+          makeNode(
+            'div',
+            { class: 'section' },
             makeNode('div', { class: 'label' }, '状态'),
             makeNode('div', { class: 'hint' }, `连接：${state.conn === 'online' ? '已连接' : '未连接'}`),
-            makeNode('div', { class: 'hint' }, '连接到已绑定的会话；昵称与头像只存在本机，不会上传。'),
+            makeNode('div', { class: 'hint' },
+              chatRegistered() ? '这个 chatId 已在桥接里登记。' : '这个 chatId 还没在桥接设置里登记。'),
+            makeNode('div', { class: 'hint' }, '昵称与头像只存在本机，不会上传。'),
           ),
         ]),
     makeNode(
@@ -2064,7 +2200,48 @@ function renderSettingsStorage() {
 }
 
 function renderSettingsAbout() {
+  // ── 诊断：出问题时先看这里，不用开控制台 ──
+  const mine = ensureAgentChatId()
+  const bySource = new Map()
+  for (const message of state.messages) {
+    const tag = String(message.chatId ?? '')
+    const key = `${tag === mine ? '我的对话' : tag} · ${message.role}`
+    bySource.set(key, (bySource.get(key) ?? 0) + 1)
+  }
+  const recent = state.messages.slice(-5).map((message) => {
+    const tag = String(message.chatId ?? '') === mine ? '' : `[${message.chatId ?? ''}]`
+    const at = Number(message.at) || 0
+    const time = at > 0 ? new Date(at).toTimeString().slice(0, 8) : '无时间'
+    return `#${message.seq} ${message.role}${tag} @${time}：${String(message.text ?? '').slice(0, 14)}`
+  })
+  const dupCount = (() => {
+    const seen = new Map()
+    for (const message of state.messages) {
+      const key = `${message.chatId ?? ''}|${message.seq}`
+      seen.set(key, (seen.get(key) ?? 0) + 1)
+    }
+    return [...seen.values()].filter((count) => count > 1).length
+  })()
+
   el.view.append(
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'label' }, '诊断'),
+      makeNode('div', { class: 'hint' }, `我的 chatId：${mine}`),
+      makeNode('div', { class: 'hint' },
+        `连接：${state.conn} · 服务端已登记：${Array.isArray(state.serverChats) ? state.serverChats.join(', ') : '（未知）'}`),
+      makeNode('div', { class: 'hint' }, `本地消息：${state.messages.length} 条，重复 seq ${dupCount} 条`),
+      makeNode('div', { class: 'hint' },
+        state.debug
+          ? `SSE 帧 ${state.debug.frames}（消息 ${state.debug.msgs} / 应用 ${state.debug.applied} / 过滤 ${state.debug.filtered}）`
+            + `，最后到达 ${state.debug.lastFrameAt ? Math.round((Date.now() - state.debug.lastFrameAt) / 1000) + ' 秒前' : '—'}`
+          : '（这个页面版本没有计数器，请强制刷新）'),
+      state.debug?.lastError
+        ? makeNode('div', { class: 'hint' }, `最后一次错误：${state.debug.lastError}`)
+        : null,
+      makeNode('div', { class: 'hint' },
+        [...bySource.entries()].map(([key, count]) => `${key} ${count}`).join(' · ') || '（无）'),
+      makeNode('div', { class: 'hint' }, recent.join(' / ') || '（无）'),
+    ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '关于'),
       makeNode('div', { class: 'hint' }, 'Pod App · 网页版/桌面版'),

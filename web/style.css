@@ -746,3 +746,12 @@ button.btn:disabled {
   color: #9ca3af;
   padding: 0 2px 4px;
 }
+/* chatId：资料页展示 8 位数字，等宽字体便于抄写 */
+.chatid {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 18px;
+  letter-spacing: 2px;
+  font-weight: 700;
+  margin-bottom: 6px;
+  user-select: all;
+}

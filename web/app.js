@@ -66,6 +66,13 @@ const state = {
   },
   /** 桥接返回的已登记 chatId 列表（welcome.chats），用于显示"是否已配对" */
   serverChats: null,
+  /**
+   * 联系人（每个对应一个 chatId）。
+   * 结构：{ chatId, name, avatar, messages[], seq, draft, unread, lastAt }
+   */
+  contacts: [],
+  /** 当前打开的对话（chatId） */
+  activeChatId: '',
   /** 已上传、等待随下一条消息发出的附件 */
   pending: [],
   /** 上传中提示 */
@@ -596,22 +603,171 @@ function ensureAgentChatId() {
 }
 
 /** 消息是否属于当前联系人：只看 chatId 是否等于自己的。 */
-function belongsToMe(message) {
-  return String(message?.chatId ?? '') === ensureAgentChatId()
+/** 某个 chatId 是否已经在桥接设置里登记（welcome.chats 为 null 时表示旧桥接，视为已登记）。 */
+function chatRegistered(chatId = activeContact()?.chatId ?? '') {
+  if (!Array.isArray(state.serverChats)) return true
+  return state.serverChats.includes(chatId)
 }
 
-/** 这个 chatId 是否已经在桥接设置里登记（welcome.chats 为 null 时表示旧桥接，视为已登记）。 */
-function chatRegistered() {
-  if (!Array.isArray(state.serverChats)) return true
-  return state.serverChats.includes(ensureAgentChatId())
+// ── 联系人（多对话）──────────────────────────────────────────────────
+const CONTACTS_KEY = 'pod.contacts'
+
+function contactStorageKey(chatId) {
+  return `pod.contact.${chatId}.messages`
+}
+
+/** 当前打开的对话；没有 activeChatId 时退回第一个。 */
+function activeContact() {
+  return state.contacts.find((item) => item.chatId === state.activeChatId) ?? state.contacts[0] ?? null
+}
+
+/** 把内存里的联系人写回 localStorage（消息按对话分键存）。 */
+function persistContacts() {
+  const meta = state.contacts.map(({ messages, ...rest }) => rest)
+  write(CONTACTS_KEY, JSON.stringify(meta))
+  for (const contact of state.contacts) {
+    write(contactStorageKey(contact.chatId), JSON.stringify(contact.messages ?? []))
+  }
+}
+
+/**
+ * 首次启动 / 升级：把旧的单对话缓存迁移成一个联系人。
+ * 之后从 pod.contacts 读回；消息本身按 chatId 分开存。
+ */
+function initContacts() {
+  const saved = parse(read(CONTACTS_KEY), null)
+  if (Array.isArray(saved) && saved.length > 0) {
+    state.contacts = saved.map((item) => ({
+      ...item,
+      messages: parse(read(contactStorageKey(item.chatId)), []),
+    }))
+    const first = state.contacts[0]
+    state.activeChatId = first.chatId
+    state.messages = first.messages
+    state.seq = Number(first.seq) || 0
+    state.draft = first.draft ?? ''
+    return
+  }
+  // 迁移：旧版只有一个对话（消息在 state.messages 里）
+  const chatId = ensureAgentChatId()
+  state.contacts = [
+    {
+      chatId,
+      name: state.profile.agentName || 'agent',
+      avatar: state.profile.agentAvatar || '',
+      messages: state.messages,
+      seq: state.seq,
+      draft: state.draft ?? '',
+      unread: 0,
+      lastAt: 0,
+    },
+  ]
+  state.activeChatId = chatId
+  persistContacts()
+}
+
+/** 切到某个对话：先把当前对话存回去，再装载目标对话。 */
+function openContact(chatId) {
+  const target = state.contacts.find((item) => item.chatId === chatId)
+  if (!target) return
+  persistMessages()
+  state.activeChatId = target.chatId
+  state.messages = target.messages
+  state.seq = Number(target.seq) || 0
+  state.draft = target.draft ?? ''
+  target.unread = 0
+  persistContacts()
+  state.view = 'chat'
+  render()
 }
 
 function persistMessages() {
   if (state.messages.length > MAX_LOCAL_MESSAGES) {
     state.messages = state.messages.slice(-MAX_LOCAL_MESSAGES)
   }
+  const contact = activeContact()
+  if (contact) {
+    contact.messages = state.messages
+    contact.seq = state.seq
+    contact.draft = state.draft ?? ''
+    if (state.messages.length > 0) {
+      contact.lastAt = Number(state.messages[state.messages.length - 1]?.at) || contact.lastAt || 0
+    }
+    persistContacts()
+  }
   write(LS.messages, JSON.stringify(state.messages))
   write(LS.seq, String(state.seq))
+}
+
+/** 生成一个没被任何联系人用过的 8 位数字 chatId。 */
+function freshChatId() {
+  const used = new Set(state.contacts.map((item) => item.chatId))
+  let next = ''
+  do {
+    next = String(Math.floor(10000000 + Math.random() * 90000000))
+  } while (used.has(next))
+  return next
+}
+
+/** 新建一个联系人（本地生成 chatId，需要人到桥接设置页登记后才能真正收发）。 */
+function addContact(name) {
+  const contact = {
+    chatId: freshChatId(),
+    name: String(name || '').trim() || 'agent',
+    avatar: '',
+    messages: [],
+    seq: 0,
+    draft: '',
+    unread: 0,
+    lastAt: 0,
+  }
+  state.contacts.push(contact)
+  persistContacts()
+  state.activeChatId = contact.chatId
+  state.messages = contact.messages
+  state.seq = 0
+  state.draft = ''
+  state.profileWho = 'agent'
+  state.view = 'profile'
+  setStatus(`已新建联系人，chatId ${contact.chatId}（去桥接设置页登记后才能收发）`)
+  render()
+  return contact
+}
+
+/** 删除联系人（连同它的本地消息）。 */
+function removeContact(chatId) {
+  const index = state.contacts.findIndex((item) => item.chatId === chatId)
+  if (index < 0) return
+  const [removed] = state.contacts.splice(index, 1)
+  write(contactStorageKey(removed.chatId), '[]')
+  const next = state.contacts[0]
+  state.activeChatId = next?.chatId ?? ''
+  state.messages = next?.messages ?? []
+  state.seq = Number(next?.seq) || 0
+  state.draft = next?.draft ?? ''
+  persistContacts()
+  persistMessages()
+  state.view = 'list'
+  setStatus('联系人已删除')
+  render()
+}
+
+/** 所有联系人合计多少条消息。 */
+function allMessagesCount() {
+  return state.contacts.reduce((sum, item) => sum + (item.messages?.length ?? 0), 0)
+}
+
+/** 清空所有联系人的消息（不动联系人本身）。 */
+function clearAllMessages() {
+  for (const contact of state.contacts) {
+    contact.messages = []
+    contact.seq = 0
+    contact.unread = 0
+  }
+  state.messages = []
+  state.seq = 0
+  persistContacts()
+  persistMessages()
 }
 
 function persistNotes() {
@@ -657,8 +813,10 @@ async function pair(code) {
 
 async function sendText(text, attachments = []) {
   if (!state.token) throw new Error('尚未配对')
+  const contact = activeContact()
+  if (!contact) throw new Error('没有联系人')
   const clientMsgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const payload = { clientMsgId, chatId: ensureAgentChatId(), text }
+  const payload = { clientMsgId, chatId: contact.chatId, text }
   if (attachments.length > 0) payload.attachments = attachments.map((item) => ({ id: item.id }))
   const res = await fetch(`${state.server}/send`, {
     method: 'POST',
@@ -694,9 +852,26 @@ function clearTyping() {
 function applyMessage(message) {
   if (!message || typeof message.seq !== 'number') return
   state.debug.msgs += 1
-  // V2：只收属于当前联系人的消息（chatId 必须等于自己的）
-  if (!belongsToMe(message)) {
+  // 按 chatId 找到对应联系人；找不到 = 不属于任何已建联系人，忽略
+  const chatId = String(message.chatId ?? '')
+  const contact = state.contacts.find((item) => item.chatId === chatId)
+  if (!contact) {
     state.debug.filtered += 1
+    return
+  }
+  // 不是当前打开的那个对话：只累加未读，消息进它的缓存
+  if (contact.chatId !== state.activeChatId || state.view !== 'chat') {
+    contact.messages.push(message)
+    if (contact.messages.length > MAX_LOCAL_MESSAGES) {
+      contact.messages = contact.messages.slice(-MAX_LOCAL_MESSAGES)
+    }
+    if (message.role === 'agent') {
+      contact.unread = (Number(contact.unread) || 0) + 1
+      contact.lastAt = Number(message.at) || contact.lastAt || 0
+      notify(message.text, contact.name)
+    }
+    persistContacts()
+    render()
     return
   }
   // 去重键不能只看 seq：桥接重启后编号会重来，新旧消息的 seq 可能撞车，
@@ -716,7 +891,7 @@ function applyMessage(message) {
 
   if (message.role === 'agent') {
     clearTyping()
-    notify(message.text)
+    notify(message.text, contact.name)
   }
   // 本地缓存写失败（配额/隐私模式）不能连累渲染：先画出来，再报告错误
   try {
@@ -731,13 +906,16 @@ function applyMessage(message) {
   }
 }
 
-function notify(text) {
+function notify(text, who = '') {
   if (!state.pushEnabled) return
+  // 文案带联系人名：「[肥鱼] 晚上好」。名字取本地联系人，不用桥接的 label。
+  const name = String(who || '').trim()
+  const body = name ? `[${name}] ${text}` : String(text)
   const native = nativeFs()
   if (native?.notify) {
     if (!document.hidden) return
     try {
-      native.notify('Pod', String(text).slice(0, 120))
+      native.notify('Pod', body.slice(0, 120))
     } catch {
       // 忽略
     }
@@ -746,7 +924,7 @@ function notify(text) {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return
   if (!document.hidden) return
   try {
-    new Notification('Pod', { body: String(text).slice(0, 120) })
+    new Notification(name || 'Pod', { body: body.slice(0, 120) })
   } catch {
     // 通知失败不影响主流程
   }
@@ -778,7 +956,10 @@ async function connect() {
     //
     // V2：since 必须是 {chatId: 0} 的映射——数字 0 会被桥接当成"旧客户端"，
     // 只回主对话（private）的缓冲，自己对话的历史就永远补不回来。
-    const since = encodeURIComponent(JSON.stringify({ [ensureAgentChatId()]: 0 }))
+    const currentChatId = activeContact()?.chatId ?? ''
+    const since = encodeURIComponent(
+      JSON.stringify(currentChatId ? { [currentChatId]: 0 } : {}),
+    )
     const res = await fetch(`${state.server}/events?since=${since}`, {
       headers: { authorization: `Bearer ${state.token}` },
       signal: controller.signal,
@@ -832,21 +1013,11 @@ function handleSseBlock(block) {
     state.debug.lastFrameAt = Date.now()
     if (frame.type === 'welcome') {
       setConn('online')
-      const mine = ensureAgentChatId()
+      const mine = activeContact()?.chatId ?? ''
       if (Array.isArray(frame.chats)) {
         state.serverChats = frame.chats.map((row) => String(row.chatId))
-        // 新桥接：本地缓存里**不属于自己这个对话**的旧消息清掉。
-        // 典型场景：先绑过 private、后来删了它，残留消息会让列表顺序错乱。
-        const before = state.messages.length
-        state.messages = state.messages.filter(
-          (item) => String(item.chatId ?? '') === mine,
-        )
-        if (state.messages.length !== before) {
-          persistMessages()
-          state.status = `已清理 ${before - state.messages.length} 条其它对话的旧缓存`
-        }
       }
-      if (!chatRegistered()) {
+      if (mine && !chatRegistered(mine)) {
         state.status = `这个 chatId（${mine}）还没在桥接设置里登记，消息发不出去`
       }
       // 重启判断只看**自己这个对话**的 seq（V2 每个 chatId 各自一条数轴）
@@ -861,10 +1032,7 @@ function handleSseBlock(block) {
         // 服务端 seq 比本地小 = 桥接重启过，它的编号从 1 重新开始。
         // 本地缓存里同样有 1、2、3… 的旧消息，新消息会被当成"重复"丢掉，
         // 所以必须把本地缓存一起清掉，重新收。
-        state.messages = []
-        state.seq = 0
-        persistMessages()
-        write(LS.seq, '0')
+        clearAllMessages()
         state.status = '连接已重置，本地缓存已清空'
       }
       render()
@@ -969,27 +1137,37 @@ function previewText(message) {
 }
 
 function renderMessages() {
-  const last = state.messages[state.messages.length - 1]
-  el.view.append(
-    makeNode(
-      'div',
-      { class: 'row', onclick: () => {
-        state.view = 'chat'
-        render()
-      } },
-      avatarNode(state.profile.agentAvatar, state.profile.agentName || 'agent', 'row'),
+  if (state.contacts.length === 0) {
+    el.view.append(makeNode('div', { class: 'empty', text: '还没有联系人' }))
+    return
+  }
+  for (const contact of state.contacts) {
+    const last = contact.messages[contact.messages.length - 1]
+    const unread = Number(contact.unread) || 0
+    el.view.append(
       makeNode(
         'div',
-        { class: 'row-main' },
-        makeNode('div', { class: 'row-title', text: state.profile.agentName || 'agent' }),
-        makeNode('div', {
-          class: 'row-sub',
-          text: last ? `${last.role === 'agent' ? '' : '我：'}${previewText(last)}` : '还没有消息',
-        }),
+        {
+          class: 'row',
+          onclick: () => openContact(contact.chatId),
+        },
+        avatarNode(contact.avatar, contact.name || 'agent', 'row'),
+        makeNode(
+          'div',
+          { class: 'row-main' },
+          makeNode('div', { class: 'row-title', text: contact.name || 'agent' }),
+          makeNode('div', {
+            class: 'row-sub',
+            text: last ? `${last.role === 'agent' ? '' : '我：'}${previewText(last)}` : '还没有消息',
+          }),
+        ),
+        unread > 0
+          ? makeNode('div', { class: 'badge', text: unread > 99 ? '99+' : String(unread) })
+          : null,
+        makeNode('div', { class: 'row-sub', text: last ? fmtTime(last.at) : '' }),
       ),
-      makeNode('div', { class: 'row-sub', text: last ? fmtTime(last.at) : '' }),
-    ),
-  )
+    )
+  }
 }
 
 function fileUrl(attachment) {
@@ -1206,8 +1384,9 @@ function renderChat() {
   const list = makeNode('div', { class: 'chat-list' })
   // 只画属于当前联系人的消息：缓存里可能残留别的对话（例如删掉 private 之前的扇出副本），
   // 它们在时间轴上会插错位置，所以渲染层再拦一道。
-  const mine = ensureAgentChatId()
-  const visible = state.messages.filter((item) => String(item.chatId ?? '') === mine)
+  const contact = activeContact()
+  const chatId = contact?.chatId ?? ''
+  const visible = state.messages.filter((item) => String(item.chatId ?? '') === chatId)
   for (const message of visible) {
     const cls =
       message.role === 'agent' ? 'bubble them' : message.role === 'user' ? 'bubble me' : 'bubble system'
@@ -1215,8 +1394,8 @@ function renderChat() {
       list.append(makeNode('div', { class: cls }, ...bubbleNodes(message)))
     } else {
       const mine = message.role === 'user'
-      const who = mine ? state.profile.myAvatar : state.profile.agentAvatar
-      const whoName = mine ? state.profile.myName : state.profile.agentName
+      const who = mine ? state.profile.myAvatar : contact?.avatar || ''
+      const whoName = mine ? state.profile.myName : contact?.name || 'agent'
       list.append(
         makeNode('div', { class: `msg-row ${mine ? 'mine' : 'theirs'}` },
           makeNode('div', {
@@ -1240,6 +1419,7 @@ function renderChat() {
   input.value = state.draft
   input.addEventListener('input', () => {
     state.draft = input.value
+    if (contact) contact.draft = input.value
   })
   input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -1329,21 +1509,51 @@ async function submitDraft() {
 }
 
 function renderContacts() {
-  el.view.append(
-    makeNode(
-      'div',
-      { class: 'row', onclick: () => {
-        state.profileWho = 'agent'
-        state.view = 'profile'
-        render()
-      } },
-      avatarNode(state.profile.agentAvatar, state.profile.agentName || 'agent', 'row'),
+  for (const contact of state.contacts) {
+    const registered = chatRegistered(contact.chatId)
+    el.view.append(
       makeNode(
         'div',
-        { class: 'row-main' },
-        makeNode('div', { class: 'row-title', text: state.profile.agentName || 'agent' }),
-        makeNode('div', { class: 'row-sub', text: state.conn === 'online' ? '在线' : '离线' }),
+        {
+          class: 'row',
+          onclick: () => {
+            state.activeChatId = contact.chatId
+            state.messages = contact.messages
+            state.seq = Number(contact.seq) || 0
+            state.profileWho = 'agent'
+            state.view = 'profile'
+            render()
+          },
+        },
+        avatarNode(contact.avatar, contact.name || 'agent', 'row'),
+        makeNode(
+          'div',
+          { class: 'row-main' },
+          makeNode('div', { class: 'row-title', text: contact.name || 'agent' }),
+          makeNode('div', {
+            class: 'row-sub',
+            text: `${contact.chatId} · ${registered ? '已登记' : '未登记'}`,
+          }),
+        ),
+        makeNode('div', { class: 'chev', text: '›' }),
       ),
+    )
+  }
+
+  el.view.append(
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'actions' },
+        makeNode('button', {
+          class: 'btn primary',
+          onclick: () => {
+            const name = typeof window.prompt === 'function' ? window.prompt('新联系人的名字（可稍后改）', 'agent') : 'agent'
+            if (name === null) return
+            addContact(name)
+          },
+        }, '新建联系人'),
+      ),
+      makeNode('div', { class: 'hint' },
+        '每个联系人有自己的 chatId，需要在桥接设置页登记之后才能收发消息。'),
     ),
   )
 }
@@ -1559,8 +1769,9 @@ function pickBackgroundImage(onPicked) {
 
 function renderProfile() {
   const isMe = state.profileWho === 'me'
-  const name = isMe ? state.profile.myName : state.profile.agentName
-  const avatar = isMe ? state.profile.myAvatar : state.profile.agentAvatar
+  const contact = isMe ? null : activeContact()
+  const name = isMe ? state.profile.myName : contact?.name || 'agent'
+  const avatar = isMe ? state.profile.myAvatar : contact?.avatar || ''
   const nameInput = makeNode('input', { type: 'text', value: name ?? '' })
 
   el.view.append(
@@ -1573,7 +1784,12 @@ function renderProfile() {
           class: 'profile-avatar',
           onclick: () => {
             pickImage((dataUrl) => {
-              saveProfile(isMe ? { myAvatar: dataUrl } : { agentAvatar: dataUrl })
+              if (isMe) {
+                saveProfile({ myAvatar: dataUrl })
+              } else if (contact) {
+                contact.avatar = dataUrl
+                persistContacts()
+              }
               setStatus('头像已更新')
             })
           },
@@ -1590,7 +1806,12 @@ function renderProfile() {
           class: 'btn primary',
           onclick: () => {
             const next = nameInput.value.trim() || (isMe ? '我' : 'agent')
-            saveProfile(isMe ? { myName: next } : { agentName: next })
+            if (isMe) {
+              saveProfile({ myName: next })
+            } else if (contact) {
+              contact.name = next
+              persistContacts()
+            }
             setStatus('已保存')
           },
         }, '保存昵称'),
@@ -1607,10 +1828,22 @@ function renderProfile() {
           ? makeNode('button', {
               class: 'btn',
               onclick: () => {
-                saveProfile({ agentAvatar: '' })
+                if (contact) {
+                  contact.avatar = ''
+                  persistContacts()
+                }
                 setStatus('已清除头像')
               },
             }, '清除头像')
+          : null,
+        !isMe && state.contacts.length > 1 && contact
+          ? makeNode('button', {
+              class: 'btn danger',
+              onclick: () => {
+                if (!confirm(`删除联系人「${contact.name || contact.chatId}」？\n\n本机保存的聊天记录会一起删除。`)) return
+                removeContact(contact.chatId)
+              },
+            }, '删除联系人')
           : null,
       ),
     ),
@@ -1628,14 +1861,14 @@ function renderProfile() {
             'div',
             { class: 'section' },
             makeNode('div', { class: 'label' }, 'chatId'),
-            makeNode('div', { class: 'chatid' }, ensureAgentChatId()),
+            makeNode('div', { class: 'chatid' }, contact?.chatId ?? ''),
             makeNode('div', { class: 'hint' },
               '把这个 8 位数字填到桥接设置页对应的会话那一行（桥接不会自动知道它）。'),
             makeNode('div', { class: 'actions' },
               makeNode('button', {
                 class: 'btn',
                 onclick: () => {
-                  const value = ensureAgentChatId()
+                  const value = contact?.chatId ?? ''
                   const done = () => setStatus('已复制 chatId')
                   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(value).then(done, done)
                   else done()
@@ -1649,7 +1882,9 @@ function renderProfile() {
             makeNode('div', { class: 'label' }, '状态'),
             makeNode('div', { class: 'hint' }, `连接：${state.conn === 'online' ? '已连接' : '未连接'}`),
             makeNode('div', { class: 'hint' },
-              chatRegistered() ? '这个 chatId 已在桥接里登记。' : '这个 chatId 还没在桥接设置里登记。'),
+              contact && chatRegistered(contact.chatId)
+                ? '这个 chatId 已在桥接里登记。'
+                : '这个 chatId 还没在桥接设置里登记。'),
             makeNode('div', { class: 'hint' }, '昵称与头像只存在本机，不会上传。'),
           ),
         ]),
@@ -2158,23 +2393,21 @@ function renderSettingsStorage() {
     ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '缓存'),
-      makeNode('div', { class: 'hint' }, `私聊消息 ${state.messages.length} 条 · 动态 ${state.notes.length} 条`),
+      makeNode('div', { class: 'hint' }, `私聊消息 ${allMessagesCount()} 条（${state.contacts.length} 个联系人）· 动态 ${state.notes.length} 条`),
       makeNode('div', { class: 'hint' },
-        '消息按会话分开存（当前只有一个私聊）。清空某类不影响其它类，也不动资料与文件库。'),
+        '消息按联系人各自分开存。清空某类不影响其它类，也不动资料与文件库。'),
       makeNode('div', { class: 'hint' }, '消息只保存在本机，清空后无法恢复。'),
       makeNode('div', { class: 'actions' },
         makeNode('button', {
           class: 'btn',
           onclick: () => {
-            const count = state.messages.length
+            const count = allMessagesCount()
             const ok = confirm(
               `清空私聊消息缓存？\n\n将删除本机保存的 ${count} 条聊天记录，删除后本机无法恢复。\n` +
               '不会删除：服务端会话本身、资料、文件库。',
             )
             if (!ok) return
-            state.messages = []
-            state.seq = 0
-            persistMessages()
+            clearAllMessages()
             setStatus('私聊消息缓存已清空')
           },
         }, '清空私聊消息'),
@@ -2201,13 +2434,18 @@ function renderSettingsStorage() {
 
 function renderSettingsAbout() {
   // ── 诊断：出问题时先看这里，不用开控制台 ──
-  const mine = ensureAgentChatId()
+  const mine = activeContact()?.chatId ?? ''
   const bySource = new Map()
-  for (const message of state.messages) {
-    const tag = String(message.chatId ?? '')
-    const key = `${tag === mine ? '我的对话' : tag} · ${message.role}`
-    bySource.set(key, (bySource.get(key) ?? 0) + 1)
+  for (const contact of state.contacts) {
+    for (const message of contact.messages ?? []) {
+      // 统计键用 chatId（唯一），名字只做显示：
+      // 两个联系人重名时不能用名字当键，否则计数会被合并
+      const label = contact.name ? `${contact.name}(${String(contact.chatId).slice(-4)})` : contact.chatId
+      const key = `${label} · ${message.role}`
+      bySource.set(key, (bySource.get(key) ?? 0) + 1)
+    }
   }
+  const totalMessages = state.contacts.reduce((sum, item) => sum + (item.messages?.length ?? 0), 0)
   const recent = state.messages.slice(-5).map((message) => {
     const tag = String(message.chatId ?? '') === mine ? '' : `[${message.chatId ?? ''}]`
     const at = Number(message.at) || 0
@@ -2229,7 +2467,7 @@ function renderSettingsAbout() {
       makeNode('div', { class: 'hint' }, `我的 chatId：${mine}`),
       makeNode('div', { class: 'hint' },
         `连接：${state.conn} · 服务端已登记：${Array.isArray(state.serverChats) ? state.serverChats.join(', ') : '（未知）'}`),
-      makeNode('div', { class: 'hint' }, `本地消息：${state.messages.length} 条，重复 seq ${dupCount} 条`),
+      makeNode('div', { class: 'hint' }, `联系人 ${state.contacts.length} 个 · 本地消息 ${totalMessages} 条，重复 seq ${dupCount} 条`),
       makeNode('div', { class: 'hint' },
         state.debug
           ? `SSE 帧 ${state.debug.frames}（消息 ${state.debug.msgs} / 应用 ${state.debug.applied} / 过滤 ${state.debug.filtered}）`
@@ -2400,7 +2638,7 @@ function renderSettings() {
 
       makeNode('div', { class: 'hint' }, `· 资料：昵称、头像、聊天背景（${state.profile.myName || '我'} / ${state.profile.agentName || 'agent'}）`),
       makeNode('div', { class: 'hint' }, '· 文件库：收发过的文件原件（清缓存不会删）'),
-      makeNode('div', { class: 'hint' }, `· 缓存：消息 ${state.messages.length} 条、动态 ${state.notes.length} 条`),
+      makeNode('div', { class: 'hint' }, `· 缓存：消息 ${allMessagesCount()} 条、动态 ${state.notes.length} 条`),
 
       makeNode('div', { class: 'hint', id: 'file-usage' }, '文件库占用：统计中…'),
 
@@ -2422,10 +2660,8 @@ function renderSettings() {
           class: 'btn danger',
           onclick: () => {
             if (!confirm('清空消息与动态缓存？不会影响资料和文件库。')) return
-            state.messages = []
+            clearAllMessages()
             state.notes = []
-            state.seq = 0
-            persistMessages()
             persistNotes()
             setStatus('缓存已清空')
           },
@@ -2510,6 +2746,8 @@ void listStickers()
     render()
   })
   .catch(() => {})
+// 联系人集合（旧版单对话缓存会在这里被迁移成第一个联系人）
+initContacts()
 render()
 setConn(state.token ? 'connecting' : 'offline')
 if (state.token) void connect()

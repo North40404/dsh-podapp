@@ -42,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     /** 点通知后待执行的跳转：等页面加载完再切到对话页 */
     private var pendingOpenChat = false
+    /** 通知点进来时要打开哪个对话（空 = 上次停留的） */
+    private var pendingOpenChatId = ""
 
     /**
      * 按网页的 accept 构造选择器。
@@ -120,6 +122,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         pendingOpenChat = intent?.getBooleanExtra(EXTRA_OPEN_CHAT, false) == true
+        if (pendingOpenChat) pendingOpenChatId = intent?.getStringExtra(EXTRA_CHAT_ID) ?: ""
         webView.loadUrl("https://appassets.androidplatform.net/assets/web/index.html")
         requestNotificationPermission()
     }
@@ -129,20 +132,26 @@ class MainActivity : AppCompatActivity() {
         // App 已在运行：不走 onCreate，这里直接处理跳转
         if (intent?.getBooleanExtra(EXTRA_OPEN_CHAT, false) == true) {
             pendingOpenChat = true
-            flushPendingOpenChat()
+            pendingOpenChatId = intent?.getStringExtra(EXTRA_CHAT_ID) ?: ""
+            flushPendingOpenChat(0)
         }
     }
 
     /** 页面就绪后再执行跳转；否则 evaluateJavascript 会打到还没初始化的页面。 */
-    private fun flushPendingOpenChat() {
+    /**
+     * 页面就绪后再执行跳转。
+     *
+     * @param delayMs 冷启动要等页面加载（200ms）；暖启动（App 已在后台）立刻执行，
+     *   否则会先露出上一次停留的对话、再跳过去（明显的"闪一下"）。
+     */
+    private fun flushPendingOpenChat(delayMs: Long = 200) {
         if (!pendingOpenChat) return
         pendingOpenChat = false
-        webView.postDelayed({
-            webView.evaluateJavascript(
-                "window.__podOpenChat && window.__podOpenChat()",
-                null,
-            )
-        }, 200)
+        val chatId = pendingOpenChatId
+        pendingOpenChatId = ""
+        val js = "window.__podOpenChat && window.__podOpenChat('" + chatId.replace("'", "") + "')"
+        val run = Runnable { webView.evaluateJavascript(js, null) }
+        if (delayMs <= 0) webView.post(run) else webView.postDelayed(run, delayMs)
     }
 
     @Deprecated("Deprecated in Java")
@@ -209,8 +218,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun notify(title: String, body: String) {
-            postNotification(title, body)
+        fun notify(title: String, body: String, chatId: String) {
+            postNotification(title, body, chatId)
         }
 
         /**
@@ -237,7 +246,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun postNotification(title: String, body: String) {
+    private fun postNotification(title: String, body: String, chatId: String) {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -246,6 +255,7 @@ class MainActivity : AppCompatActivity() {
         val intent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java).apply {
                 putExtra(EXTRA_OPEN_CHAT, true)
+                putExtra(EXTRA_CHAT_ID, chatId)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -279,5 +289,6 @@ class MainActivity : AppCompatActivity() {
         private const val CHANNEL_ID = "pod"
         private const val REQUEST_PICK = 1001
         private const val EXTRA_OPEN_CHAT = "open_chat"
+        private const val EXTRA_CHAT_ID = "chat_id"
     }
 }

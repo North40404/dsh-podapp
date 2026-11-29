@@ -235,11 +235,25 @@ button.btn:disabled {
   border-radius: 8px;
 }
 
+/* 「正在输入」：正常气泡 + 三个点轮流亮 */
 .typing {
-  align-self: flex-start;
-  color: var(--muted);
-  font-size: 13px;
-  padding: 2px 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 14px;
+}
+.typing .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted, #9ca3af);
+  animation: pod-typing 1.2s infinite ease-in-out;
+}
+.typing .dot:nth-child(2) { animation-delay: 0.15s; }
+.typing .dot:nth-child(3) { animation-delay: 0.3s; }
+@keyframes pod-typing {
+  0%, 60%, 100% { opacity: 0.25; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-2px); }
 }
 
 .chat-input {

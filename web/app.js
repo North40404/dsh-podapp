@@ -226,6 +226,31 @@ function nativeFs() {
   return typeof window !== 'undefined' && window.PodShell ? window.PodShell : null
 }
 
+/**
+ * 调原生通知桥，兼容"三参数"和"两参数"两代壳。
+ *
+ * Android 的 JavascriptInterface 是按**方法名 + 参数个数**匹配的：
+ * 少一个参数会直接抛 "method not found"，而不是忽略默认值。
+ * 所以这里先试三参数（新壳，带 chatId 可跳转），失败再退回两参数（旧壳）。
+ *
+ * @returns {boolean} 有没有成功交给原生
+ */
+function notifyNative(title, body, chatId = '') {
+  const native = nativeFs()
+  if (!native || typeof native.notify !== 'function') return false
+  try {
+    native.notify(title, body, String(chatId || ''))
+    return true
+  } catch {
+    try {
+      native.notify(title, body)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 /** blob → 纯 base64（去掉 dataURL 前缀），给 JS 桥用。 */
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
@@ -849,6 +874,16 @@ function clearTyping() {
   state.typing = false
 }
 
+/**
+ * 消息去重键。
+ *
+ * 不能只看 seq：桥接重启后编号会重来，新旧 seq 可能撞车。
+ * 加上 chatId / 时间戳 / 文本前缀后，重复投递能认出、真新消息不会误杀。
+ */
+function messageKey(item) {
+  return `${item.chatId ?? ''}|${item.seq}|${item.at ?? 0}|${String(item.text ?? '').slice(0, 40)}`
+}
+
 function applyMessage(message) {
   if (!message || typeof message.seq !== 'number') return
   state.debug.msgs += 1
@@ -859,28 +894,28 @@ function applyMessage(message) {
     state.debug.filtered += 1
     return
   }
+  // 去重放在最前面：重连时会把每个对话最近 50 条重发一遍，
+  // 非当前对话之前没做去重，导致每次重连都重复入账、未读固定增长。
+  const key = messageKey(message)
+  if (contact.messages.some((item) => messageKey(item) === key)) return
+
   // 不是当前打开的那个对话：只累加未读，消息进它的缓存
   if (contact.chatId !== state.activeChatId || state.view !== 'chat') {
     contact.messages.push(message)
+    contact.messages.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.seq - b.seq)
     if (contact.messages.length > MAX_LOCAL_MESSAGES) {
       contact.messages = contact.messages.slice(-MAX_LOCAL_MESSAGES)
     }
     if (message.role === 'agent') {
       contact.unread = (Number(contact.unread) || 0) + 1
       contact.lastAt = Number(message.at) || contact.lastAt || 0
-      notify(message.text, contact.name)
+      notify(message.text, contact.name, contact.chatId)
     }
     persistContacts()
     render()
     return
   }
-  // 去重键不能只看 seq：桥接重启后编号会重来，新旧消息的 seq 可能撞车，
-  // 那样新消息会被当成"已收到"全部丢掉（真机上就是这个现象：一条都收不到）。
-  // 加上 chatId/时间戳/开头文本，旧消息不会再有相同组合。
-  const dedupeKey = (item) =>
-    `${item.chatId ?? ''}|${item.seq}|${item.at ?? 0}|${String(item.text ?? '').slice(0, 40)}`
-  const key = dedupeKey(message)
-  if (state.messages.some((item) => dedupeKey(item) === key)) return
+
   state.messages.push(message)
   state.debug.applied += 1
   // 排序：**先按时间**，seq 只做同一毫秒的兜底。
@@ -891,7 +926,7 @@ function applyMessage(message) {
 
   if (message.role === 'agent') {
     clearTyping()
-    notify(message.text, contact.name)
+    notify(message.text, contact.name, contact.chatId)
   }
   // 本地缓存写失败（配额/隐私模式）不能连累渲染：先画出来，再报告错误
   try {
@@ -906,25 +941,20 @@ function applyMessage(message) {
   }
 }
 
-function notify(text, who = '') {
+function notify(text, who = '', chatId = '') {
   if (!state.pushEnabled) return
   // 文案带联系人名：「[肥鱼] 晚上好」。名字取本地联系人，不用桥接的 label。
   const name = String(who || '').trim()
   const body = name ? `[${name}] ${text}` : String(text)
-  const native = nativeFs()
-  if (native?.notify) {
+  if (nativeFs()?.notify) {
     if (!document.hidden) return
-    try {
-      native.notify('Pod', body.slice(0, 120))
-    } catch {
-      // 忽略
-    }
+    notifyNative('Pod', body.slice(0, 120), chatId)
     return
   }
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return
   if (!document.hidden) return
   try {
-    new Notification(name || 'Pod', { body: body.slice(0, 120) })
+    new Notification(name || 'Pod', { body: body.slice(0, 120) })  // 网页通知不支持精确跳转
   } catch {
     // 通知失败不影响主流程
   }
@@ -1416,7 +1446,17 @@ function renderChat() {
       )
     }
   }
-  if (state.typing) list.append(makeNode('div', { class: 'typing', text: '…' }))
+  if (state.typing) {
+    list.append(
+      makeNode('div', { class: 'msg-row theirs' },
+        makeNode('div', { class: 'avatar-hit' },
+          avatarNode(contact?.avatar || '', contact?.name || 'agent', 'bubble')),
+        makeNode('div', { class: 'bubble them typing' },
+          makeNode('span', { class: 'dot' }),
+          makeNode('span', { class: 'dot' }),
+          makeNode('span', { class: 'dot' }))),
+    )
+  }
   if (visible.length === 0 && !state.typing) {
     list.append(makeNode('div', { class: 'empty', text: '发一条试试' }))
   }
@@ -2282,9 +2322,7 @@ function renderSettingsMessage() {
           class: 'btn',
           onclick: () => {
             try {
-              const native = nativeFs()
-              if (native?.notify) {
-                native.notify('Pod', '这是一条测试通知')
+              if (notifyNative('Pod', '这是一条测试通知')) {
                 setStatus('已发送测试通知')
                 return
               }
@@ -2688,10 +2726,17 @@ renderSettings = function renderSettingsWithUsage() {
 
 // 供原生壳调用：点通知后直接进入对话页
 // （全局钩子，因为 app.js 是 ES 模块，模块内函数不自动挂到 window）
-window.__podOpenChat = () => {
+window.__podOpenChat = (chatId) => {
   state.tab = 'messages'
-  state.view = 'chat'
   state.status = ''
+  const want = String(chatId ?? '').trim()
+  // 通知点进来时带着 chatId：能对上就直接进那个对话，
+  // 对不上（联系人已删）就退回"上次停留的对话"，不要卡住。
+  if (want && state.contacts.some((item) => item.chatId === want)) {
+    openContact(want)
+    return
+  }
+  state.view = 'chat'
   render()
 }
 // ── 事件与启动 ────────────────────────────────────────

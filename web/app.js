@@ -29,7 +29,16 @@ const LS = {
 }
 
 const TYPING_TIMEOUT_MS = 15_000
-const MAX_LOCAL_MESSAGES = 500
+import { archiveKey, pickOlder, splitOverflow } from './archive.mjs'
+
+// 内存里最多保留多少条（超过就归档到 IndexedDB）
+// 调试旋钮：localStorage['pod.debug.maxMessages'] 改成小值就能在几十条时验证归档
+const MAX_LOCAL_MESSAGES = Number(
+  (typeof localStorage !== 'undefined' && localStorage.getItem('pod.debug.maxMessages')) || 0,
+) || 800
+// 写入 localStorage 的上限（比内存小：localStorage 只有几 MB）。
+// 与内存上限联动：调试旋钮设成 20 时，落盘也只存 20，这样才测得到归档。
+const PERSIST_MESSAGES = Math.min(500, MAX_LOCAL_MESSAGES)
 
 migrateLegacyCache()
 
@@ -209,6 +218,7 @@ const FILE_DB = 'pod-files'
 const FILE_STORE = 'files'
 const FILE_META_STORE = 'filemeta'
 const STICKER_STORE = 'stickers'
+const MESSAGE_STORE = 'messages'
 
 // 桌面壳在自家 HTTP 服务器上提供 /local/* 接口（与界面同源），
 // 用 fetch 直接调即可，不依赖 preload 注入。
@@ -303,13 +313,15 @@ function openFileDb() {
     // 版本 2：把元数据单独放一张表。
     // 为什么要拆：blob 和元数据放一起时，统计容量必须把所有 blob 反序列化出来，
     // 文件库到几 GB 时打开设置页会卡死（QQ 清理缓存慢就是这个原因）。
-    const request = indexedDB.open(FILE_DB, 2)
+    const request = indexedDB.open(FILE_DB, 3)
     request.onupgradeneeded = (event) => {
       const db = request.result
       const hadFiles = db.objectStoreNames.contains(FILE_STORE)
       if (!hadFiles) db.createObjectStore(FILE_STORE, { keyPath: 'id' })
       if (!db.objectStoreNames.contains(FILE_META_STORE)) db.createObjectStore(FILE_META_STORE, { keyPath: 'id' })
       if (!db.objectStoreNames.contains(STICKER_STORE)) db.createObjectStore(STICKER_STORE, { keyPath: 'id' })
+      // 版本 3：消息归档（超出内存上限的旧消息）
+      if (!db.objectStoreNames.contains(MESSAGE_STORE)) db.createObjectStore(MESSAGE_STORE, { keyPath: 'key' })
 
       // 只在 1 → 2 升级时迁移一次：老记录把元数据和 blob 放一起，这里补元数据。
       // 不能放在 onsuccess 里——那会每次打开数据库都全量扫一遍，文件多了直接卡死。
@@ -651,7 +663,9 @@ function persistContacts() {
   const meta = state.contacts.map(({ messages, ...rest }) => rest)
   write(CONTACTS_KEY, JSON.stringify(meta))
   for (const contact of state.contacts) {
-    write(contactStorageKey(contact.chatId), JSON.stringify(contact.messages ?? []))
+    // 只落盘最近 PERSIST_MESSAGES 条：更早的在 IndexedDB 归档里，需要时再读回来
+    const recent = (contact.messages ?? []).slice(-PERSIST_MESSAGES)
+    write(contactStorageKey(contact.chatId), JSON.stringify(recent))
   }
 }
 
@@ -702,14 +716,100 @@ function openContact(chatId) {
   state.draft = target.draft ?? ''
   target.unread = 0
   persistContacts()
+  navPush()
   state.view = 'chat'
   render()
 }
 
-function persistMessages() {
-  if (state.messages.length > MAX_LOCAL_MESSAGES) {
-    state.messages = state.messages.slice(-MAX_LOCAL_MESSAGES)
+/** 打开归档库（复用文件库同一个 IndexedDB）。 */
+function openArchiveDb() {
+  return openFileDb()
+}
+
+/** 把一批消息写进归档（异步、失败不打扰用户）。 */
+async function archiveMessages(chatId, list) {
+  if (list.length === 0 || !('indexedDB' in window)) return
+  try {
+    const db = await openArchiveDb()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(MESSAGE_STORE, 'readwrite')
+      const store = tx.objectStore(MESSAGE_STORE)
+      for (const item of list) store.put({ ...item, key: archiveKey(chatId, item.seq) })
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch (error) {
+    state.debug.lastError = `archive: ${error?.message ?? error}`
   }
+}
+
+/** 读某对话比 beforeSeq 更早的一页（升序）。 */
+async function readOlderMessages(chatId, beforeSeq, pageSize = 50) {
+  if (!('indexedDB' in window)) return []
+  const db = await openArchiveDb()
+  const prefix = String(chatId)
+  const range = IDBKeyRange.bound(`${prefix}|`, `${prefix}|~`, false, false)
+  const rows = await new Promise((resolve, reject) => {
+    const tx = db.transaction(MESSAGE_STORE, 'readonly')
+    const store = tx.objectStore(MESSAGE_STORE)
+    const found = []
+    const request = store.openCursor(range, 'prev')
+    request.onsuccess = () => {
+      const cursor = request.result
+      if (!cursor) return resolve(found)
+      const value = cursor.value
+      if (Number(value?.seq) < Number(beforeSeq) && found.length < Math.max(pageSize * 4, pageSize)) {
+        found.push(value)
+      }
+      cursor.continue()
+    }
+    request.onerror = () => reject(request.error)
+  })
+  const page = pickOlder(rows, beforeSeq, pageSize)
+  return page.map(({ key, ...message }) => message)
+}
+
+/**
+ * 加载更早的一页消息（从归档里取）。
+ *
+ * 只改内存、不写回 localStorage：写回会立刻又被上限裁掉，等于白读。
+ * 滚动位置按"高度差"补偿，避免加载后视口跳走。
+ */
+async function loadOlderMessages(contact) {
+  if (!contact || state.loadingOlder) return
+  const oldestSeq = Number(contact.messages[0]?.seq) || 0
+  if (oldestSeq <= 0) return
+  state.loadingOlder = true
+  const list = el.view.querySelector('.chat-list')
+  const beforeHeight = list ? list.scrollHeight : 0
+  const beforeScroll = list ? list.scrollTop : 0
+  try {
+    const older = await readOlderMessages(contact.chatId, oldestSeq, 50)
+    if (older.length === 0) return
+    contact.messages = [...older, ...contact.messages]
+    if (contact.chatId === state.activeChatId) state.messages = contact.messages
+    render()
+    requestAnimationFrame(() => {
+      const next = el.view.querySelector('.chat-list')
+      if (!next) return
+      next.scrollTop = beforeScroll + (next.scrollHeight - beforeHeight)
+    })
+  } catch (error) {
+    state.debug.lastError = `loadOlder: ${error?.message ?? error}`
+  } finally {
+    state.loadingOlder = false
+  }
+}
+
+function persistMessages() {
+  // 超出内存上限的旧消息：先归档到 IndexedDB，再从内存裁掉。
+  // 这样"翻不到更早"就变成"往上滚一点就能加载"。
+  const { keep, overflow } = splitOverflow(state.messages, MAX_LOCAL_MESSAGES)
+  if (overflow.length > 0) {
+    const chatId = activeContact()?.chatId ?? ''
+    if (chatId) void archiveMessages(chatId, overflow)
+  }
+  state.messages = keep
   const contact = activeContact()
   if (contact) {
     contact.messages = state.messages
@@ -753,6 +853,7 @@ function addContact(name) {
   state.seq = 0
   state.draft = ''
   state.profileWho = 'agent'
+  navPush()
   state.view = 'profile'
   setStatus(`已新建联系人，chatId ${contact.chatId}（去桥接设置页登记后才能收发）`)
   render()
@@ -772,6 +873,7 @@ function removeContact(chatId) {
   state.draft = next?.draft ?? ''
   persistContacts()
   persistMessages()
+  navReset()
   state.view = 'list'
   setStatus('联系人已删除')
   render()
@@ -903,8 +1005,10 @@ function applyMessage(message) {
   if (contact.chatId !== state.activeChatId || state.view !== 'chat') {
     contact.messages.push(message)
     contact.messages.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.seq - b.seq)
-    if (contact.messages.length > MAX_LOCAL_MESSAGES) {
-      contact.messages = contact.messages.slice(-MAX_LOCAL_MESSAGES)
+    {
+      const { keep, overflow } = splitOverflow(contact.messages, MAX_LOCAL_MESSAGES)
+      if (overflow.length > 0) void archiveMessages(contact.chatId, overflow)
+      contact.messages = keep
     }
     if (message.role === 'agent') {
       contact.unread = (Number(contact.unread) || 0) + 1
@@ -1257,27 +1361,58 @@ function closeImageViewer() {
  * 返回键分发（安卓壳的 onBackPressed 调这个）。
  * 顺序：预览层 → 对话 → 资料/编辑页 → 设置分类；返回 false 表示让原生处理（退出 App）。
  */
+// ── 导航栈 ────────────────────────────────────────────────────────────
+// 为什么用栈而不是一串 if：if 链把"层级顺序"写死在代码里，加一个页面就得多插一条、
+// 忘了插就会"返回键直接退出整页"。栈则是"进入时压、返回时弹"，新页面只要 navPush()。
+const navStack = []
+
+function navSnapshot() {
+  return {
+    tab: state.tab,
+    view: state.view,
+    settingsCat: state.settingsCat,
+    activeChatId: state.activeChatId,
+    profileWho: state.profileWho,
+  }
+}
+
+/** 进入下一页之前调用：记住"现在在哪" */
+function navPush() {
+  navStack.push(navSnapshot())
+  if (navStack.length > 30) navStack.shift()
+}
+
+/** 返回上一页；栈空返回 false（交给系统：退到上一页或退出 App） */
+function navBack() {
+  const entry = navStack.pop()
+  if (!entry) return false
+  state.tab = entry.tab
+  state.view = entry.view
+  state.settingsCat = entry.settingsCat
+  state.profileWho = entry.profileWho
+  const contact = state.contacts.find((item) => item.chatId === entry.activeChatId)
+  if (contact) {
+    state.activeChatId = contact.chatId
+    state.messages = contact.messages
+    state.seq = Number(contact.seq) || 0
+    state.draft = contact.draft ?? ''
+  }
+  state.status = ''
+  render()
+  return true
+}
+
+/** 切 tab 不是"下一页"关系：回到根并清空栈 */
+function navReset() {
+  navStack.length = 0
+}
+
 window.__podBack = () => {
   if (imageViewerEl) {
     closeImageViewer()
     return true
   }
-  if (state.view === 'chat') {
-    state.view = 'list'
-    render()
-    return true
-  }
-  if (state.view === 'profile' || state.view === 'moment-edit') {
-    state.view = 'list'
-    render()
-    return true
-  }
-  if (state.settingsCat) {
-    state.settingsCat = ''
-    render()
-    return true
-  }
-  return false
+  return navBack()
 }
 
 /** 把一条消息里的附件渲染成节点：图片内联（含 GIF，浏览器原生播放），其它是文件卡片。 */
@@ -1487,8 +1622,19 @@ function renderStickerPanel() {
 }
 
 function renderChat() {
+  // 渲染前先记住视口：重建 DOM 会丢掉滚动位置。
+  // stick=true（原本就在底部）→ 跟到底；否则恢复到原位，别把正在翻历史的用户弹回去。
+  const previousList = el.view.querySelector('.chat-list')
+  const previousScroll = previousList ? previousList.scrollTop : 0
+  const stick = !previousList
+    || previousList.scrollHeight - previousList.scrollTop - previousList.clientHeight < 60
+
   const wrapper = makeNode('div', { class: 'chat' })
   const list = makeNode('div', { class: 'chat-list' })
+  // 滚到接近顶部时，向归档要更早的一页（有就加载，没有就什么也不发生）
+  list.addEventListener('scroll', () => {
+    if (list.scrollTop < 60) void loadOlderMessages(activeContact())
+  })
   // 只画属于当前联系人的消息：缓存里可能残留别的对话（例如删掉 private 之前的扇出副本），
   // 它们在时间轴上会插错位置，所以渲染层再拦一道。
   const contact = activeContact()
@@ -1509,6 +1655,7 @@ function renderChat() {
             class: 'avatar-hit',
             onclick: () => {
               state.profileWho = mine ? 'me' : 'agent'
+              navPush()
               state.view = 'profile'
               render()
             },
@@ -1594,7 +1741,8 @@ function renderChat() {
   // 表现就是"新消息在下面但看不到"。
   const scrollToBottom = () => {
     const chatList = el.view.querySelector('.chat-list')
-    if (chatList) chatList.scrollTop = chatList.scrollHeight
+    if (!chatList) return
+    chatList.scrollTop = stick ? chatList.scrollHeight : previousScroll
   }
   requestAnimationFrame(scrollToBottom)
   setTimeout(scrollToBottom, 120)
@@ -1638,6 +1786,7 @@ function renderContacts() {
             state.messages = contact.messages
             state.seq = Number(contact.seq) || 0
             state.profileWho = 'agent'
+            navPush()
             state.view = 'profile'
             render()
           },
@@ -2011,8 +2160,10 @@ function renderProfile() {
       makeNode('button', {
         class: 'btn',
         onclick: () => {
-          state.view = 'list'
-          render()
+          if (!navBack()) {
+            state.view = 'list'
+            render()
+          }
         },
       }, '返回'),
     ),
@@ -2032,6 +2183,7 @@ function renderMoments() {
         class: 'btn primary',
         onclick: () => {
           state.editingNoteId = ''
+          navPush()
           state.view = 'moment-edit'
           render()
         },
@@ -2160,6 +2312,7 @@ function renderSettingsHome() {
       makeNode('div', {
         class: 'row',
         onclick: () => {
+          navPush()
           state.settingsCat = cat.id
           render()
         },
@@ -2179,8 +2332,10 @@ function settingsHeader(title) {
       makeNode('button', {
         class: 'btn',
         onclick: () => {
-          state.settingsCat = ''
-          render()
+          if (!navBack()) {
+            state.settingsCat = ''
+            render()
+          }
         },
       }, '‹ 返回'),
       makeNode('div', { class: 'label', text: title }),
@@ -2281,6 +2436,7 @@ function renderSettingsAppearance() {
           class: 'btn',
           onclick: () => {
             state.profileWho = 'me'
+            navPush()
             state.view = 'profile'
             render()
           },
@@ -2295,6 +2451,7 @@ function renderSettingsAppearance() {
           class: 'btn',
           onclick: () => {
             state.profileWho = 'agent'
+            navPush()
             state.view = 'profile'
             render()
           },
@@ -2579,7 +2736,7 @@ function renderSettingsAbout() {
   el.view.append(
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '诊断'),
-      makeNode('div', { class: 'hint' }, `我的 chatId：${mine}`),
+      makeNode('div', { class: 'hint' }, `我的 chatId：${mine}（内存 ${MAX_LOCAL_MESSAGES} / 落盘 ${PERSIST_MESSAGES} 条）`),
       makeNode('div', { class: 'hint' },
         `连接：${state.conn} · 服务端已登记：${Array.isArray(state.serverChats) ? state.serverChats.join(', ') : '（未知）'}`),
       makeNode('div', { class: 'hint' }, `联系人 ${state.contacts.length} 个 · 本地消息 ${totalMessages} 条，重复 seq ${dupCount} 条`),
@@ -2815,6 +2972,7 @@ el.tabs.addEventListener('click', (event) => {
   const button = event.target.closest('.tab')
   if (!button) return
   state.tab = button.dataset.tab
+  navReset()
   state.view = 'list'
   state.settingsCat = ''
   state.status = ''
@@ -2823,6 +2981,7 @@ el.tabs.addEventListener('click', (event) => {
 
 // 返回：从聊天页回到消息列表（只注册一次，不能放在 render 里）
 el.back?.addEventListener('click', () => {
+  if (navBack()) return
   state.view = 'list'
   render()
 })

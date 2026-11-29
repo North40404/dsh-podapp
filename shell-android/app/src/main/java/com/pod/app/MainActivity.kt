@@ -178,8 +178,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+        // 先问界面：图片预览层 / 对话页 / 资料页 各能消费一次返回；
+        // 返回 "false" 才交给系统（退到上一页或退出 App）。
+        // 这样返回键是"逐层退出"，而不是直接把 SPA 顶回列表并重载。
+        webView.evaluateJavascript(
+            "(function(){try{return window.__podBack ? String(window.__podBack()) : 'false'}catch(e){return 'false'}})()",
+        ) { result ->
+            if (result?.trim('"') == "true") return@evaluateJavascript
+            if (webView.canGoBack()) webView.goBack() else finish()
+        }
     }
 
     /** Exposed to the web UI as window.PodShell. */

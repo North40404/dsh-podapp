@@ -1217,6 +1217,69 @@ function fmtSize(bytes) {
   return `${(value / 1024 / 1024).toFixed(1)} MB`
 }
 
+// ── 图片预览层 ────────────────────────────────────────────────────────
+// 为什么不用新窗口/新页面：WebView 里那是导航，返回键会退回上一页并重载整个 SPA。
+let imageViewerEl = null
+
+/** 打开大图：点空白/关闭按钮/返回键都能退出；点图片切换 1x ↔ 2x。 */
+function openImageViewer(src, name = '') {
+  closeImageViewer()
+  const image = makeNode('img', { class: 'viewer-image', src })
+  const caption = makeNode('div', { class: 'viewer-caption', text: name })
+  const close = makeNode('button', { class: 'viewer-close', text: '×' })
+  const overlay = makeNode('div', { class: 'image-viewer' }, image, close, caption)
+
+  let zoomed = false
+  image.addEventListener('click', (event) => {
+    event.stopPropagation()
+    zoomed = !zoomed
+    image.classList.toggle('zoomed', zoomed)
+  })
+  // 点背景关闭（点图片本身不算）
+  overlay.addEventListener('click', () => closeImageViewer())
+  close.addEventListener('click', (event) => {
+    event.stopPropagation()
+    closeImageViewer()
+  })
+  document.body.append(overlay)
+  imageViewerEl = overlay
+  document.body.classList.add('viewer-open')
+}
+
+function closeImageViewer() {
+  if (!imageViewerEl) return
+  imageViewerEl.remove()
+  imageViewerEl = null
+  document.body.classList.remove('viewer-open')
+}
+
+/**
+ * 返回键分发（安卓壳的 onBackPressed 调这个）。
+ * 顺序：预览层 → 对话 → 资料/编辑页 → 设置分类；返回 false 表示让原生处理（退出 App）。
+ */
+window.__podBack = () => {
+  if (imageViewerEl) {
+    closeImageViewer()
+    return true
+  }
+  if (state.view === 'chat') {
+    state.view = 'list'
+    render()
+    return true
+  }
+  if (state.view === 'profile' || state.view === 'moment-edit') {
+    state.view = 'list'
+    render()
+    return true
+  }
+  if (state.settingsCat) {
+    state.settingsCat = ''
+    render()
+    return true
+  }
+  return false
+}
+
 /** 把一条消息里的附件渲染成节点：图片内联（含 GIF，浏览器原生播放），其它是文件卡片。 */
 function attachmentNodes(attachments, persist = true) {
   const list = Array.isArray(attachments) ? attachments : []
@@ -1230,7 +1293,15 @@ function attachmentNodes(attachments, persist = true) {
       void resolveFileUrl(attachment.id, attachment, persist).then((localUrl) => {
         if (localUrl) img.src = localUrl
       })
-      return makeNode('a', { class: 'attach-image', href: url, target: '_blank', rel: 'noreferrer' }, img)
+      // 不用 <a href>：WebView 里那是一次页面导航（历史多一页、返回键会重载 SPA），
+      // 而且 target=_blank 在 WebView 里打不开。改成应用内预览层，返回键也能分层处理。
+      img.classList.add('zoomable')
+      const holder = makeNode('div', { class: 'attach-image' }, img)
+      holder.addEventListener('click', (event) => {
+        event.preventDefault()
+        openImageViewer(img.currentSrc || img.src, attachment.name ?? '')
+      })
+      return holder
     }
     const card = makeNode('a', { class: 'attach-file', href: url, target: '_blank', rel: 'noreferrer', download: attachment.name ?? '' },
       makeNode('div', { class: 'attach-icon', text: '📄' }),

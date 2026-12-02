@@ -8,6 +8,46 @@
   --danger: #dc2626;
   --bubble-me: #3b82f6;
   --bubble-them: #ffffff;
+  /* 字号（按数值命名：要整体调大，改这里一处） */
+  --fs-10: 10px;
+  --fs-11: 11px;
+  --fs-12: 12px;
+  --fs-13: 13px;
+  --fs-14: 14px;
+  --fs-15: 15px;
+  --fs-16: 16px;
+  --fs-17: 17px;
+  --fs-18: 18px;
+  --fs-20: 20px;
+  --fs-22: 22px;
+  --fs-24: 24px;
+  --fs-28: 28px;
+  --fs-32: 32px;
+  --fs-40: 40px;
+  --fs-42: 42px;
+  /* 圆角 */
+  --radius-4: 4px;
+  --radius-6: 6px;
+  --radius-8: 8px;
+  --radius-9: 9px;
+  --radius-10: 10px;
+  --radius-12: 12px;
+  --radius-14: 14px;
+  --radius-16: 16px;
+  --radius-999: 999px;
+  /* 间距（4 的倍数） */
+  --sp-2: 2px;
+  --sp-4: 4px;
+  --sp-6: 6px;
+  --sp-8: 8px;
+  --sp-10: 10px;
+  --sp-12: 12px;
+  --sp-14: 14px;
+  --sp-16: 16px;
+  --sp-20: 20px;
+  --sp-24: 24px;
+  --sp-28: 28px;
+  --sp-32: 32px;
 }
 
 * {
@@ -61,7 +101,7 @@ body {
 }
 
 .conn {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--muted);
 }
 .conn.online {
@@ -69,6 +109,149 @@ body {
 }
 .conn.offline {
   color: var(--danger);
+}
+
+/* 云端群文件：一行一个文件 */
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  padding: var(--sp-8) 0;
+  border-bottom: 1px solid var(--line);
+}
+.file-main {
+  flex: 1;
+  min-width: 0;
+}
+.file-name {
+  font-size: var(--fs-14);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 会话设置：成员行与紧凑按钮 */
+.member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-8);
+  padding: var(--sp-6) 0;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-14);
+}
+.member-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.btn.tiny {
+  padding: 3px 10px;
+  font-size: var(--fs-12);
+}
+.actions.wrap {
+  flex-wrap: wrap;
+}
+
+/* 群聊：气泡里的 @ 对象 */
+.bubble-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 2px;
+}
+.mention-tag {
+  font-size: var(--fs-12);
+  color: var(--accent);
+  background: rgba(59, 130, 246, 0.12);
+  border-radius: 999px;
+  padding: 0 6px;
+}
+.bubble.me .mention-tag {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* 群聊 @ 选择器 */
+.mention-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-6);
+  padding: var(--sp-6) var(--sp-12);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.mention-hint {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--fs-13);
+}
+.mention-chip {
+  flex: none;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+.mention-chip.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.mention-chip[disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 建群页：一行一个可勾选的 agent */
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  padding: var(--sp-8) 0;
+  font-size: var(--fs-14);
+}
+
+/* 群聊：气泡上方的发送者名字 */
+.msg-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  /* 关键：占满行内剩余宽度。否则 .bubble 的 max-width:78% 会按"内容宽度"算，
+     气泡被压成极窄一条（@ 标签会把文字挤成竖排）。 */
+  flex: 1 1 auto;
+}
+.msg-sender {
+  font-size: var(--fs-11);
+  color: var(--muted);
+  margin: 0 0 2px var(--sp-8);
+}
+
+/* 联系人页的分组标题（私聊 / 群聊） */
+.group-head {
+  padding: var(--sp-12) var(--sp-12) var(--sp-4);
+  font-size: var(--fs-12);
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* 会话设置入口（聊天页右上角） */
+#menu {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-18);
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+#menu[hidden] {
+  display: none;
 }
 
 /* ── 内容区 ────────────────────────────────────────── */
@@ -108,7 +291,7 @@ body {
 }
 
 .row-sub {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
@@ -121,13 +304,13 @@ body {
 }
 
 .label {
-  font-size: 13px;
+  font-size: var(--fs-13);
   font-weight: 600;
   margin-bottom: 6px;
 }
 
 .hint {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--muted);
   line-height: 1.7;
 }
@@ -139,7 +322,7 @@ select {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   font: inherit;
   background: #fff;
   color: var(--text);
@@ -153,7 +336,7 @@ textarea {
 button.btn {
   padding: 8px 14px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   background: #fff;
   font: inherit;
   cursor: pointer;
@@ -183,7 +366,7 @@ button.btn:disabled {
 }
 
 .status {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--muted);
   margin-top: 6px;
   min-height: 18px;
@@ -208,7 +391,7 @@ button.btn:disabled {
 .bubble {
   max-width: 78%;
   padding: 8px 12px;
-  border-radius: 12px;
+  border-radius: var(--radius-12);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -231,8 +414,8 @@ button.btn:disabled {
   align-self: center;
   background: #f1f3f5;
   color: var(--muted);
-  font-size: 12px;
-  border-radius: 8px;
+  font-size: var(--fs-12);
+  border-radius: var(--radius-8);
 }
 
 /* 「正在输入」：正常气泡 + 三个点轮流亮 */
@@ -278,7 +461,7 @@ button.btn:disabled {
   padding: 0 16px;
   white-space: nowrap;
   border: 1px solid var(--accent);
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   background: var(--accent);
   color: #fff;
   font: inherit;
@@ -297,6 +480,17 @@ button.btn:disabled {
   border-top: 1px solid var(--line);
   background: var(--panel);
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* hidden 属性默认只是 UA 样式，会被下面的 display:flex 等作者样式覆盖。
+   全局兜底：任何 hidden 都必须真的不显示 */
+[hidden] {
+  display: none !important;
+}
+
+/* 未登录要整屏隐藏 tab 栏 */
+#tabs[hidden] {
+  display: none;
 }
 
 .tab {
@@ -335,7 +529,7 @@ button.btn:disabled {
 }
 
 .moment-time {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--muted);
   margin-bottom: 4px;
 }
@@ -355,9 +549,9 @@ button.btn:disabled {
   width: 40px;
   height: 40px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   background: #fff;
-  font-size: 20px;
+  font-size: var(--fs-20);
   line-height: 1;
   color: #4b5563;
   cursor: pointer;
@@ -377,7 +571,7 @@ button.btn:disabled {
 .attach-image img {
   max-width: 220px;
   max-height: 220px;
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   display: block;
 }
 
@@ -387,7 +581,7 @@ button.btn:disabled {
   gap: 8px;
   padding: 8px 10px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   background: #fff;
   text-decoration: none;
   /* 卡片是白底，不能继承气泡的白色文字（蓝气泡里会变成白字白底，看不见文件名） */
@@ -396,7 +590,7 @@ button.btn:disabled {
 }
 
 .attach-icon {
-  font-size: 18px;
+  font-size: var(--fs-18);
 }
 
 .attach-main {
@@ -404,7 +598,7 @@ button.btn:disabled {
 }
 
 .attach-name {
-  font-size: 13px;
+  font-size: var(--fs-13);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -412,7 +606,7 @@ button.btn:disabled {
 }
 
 .attach-size {
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: #6b7280;
 }
 
@@ -429,23 +623,23 @@ button.btn:disabled {
   align-items: center;
   gap: 6px;
   padding: 4px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-999);
   background: #eef2ff;
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 
 .pending-remove {
   border: none;
   background: transparent;
   cursor: pointer;
-  font-size: 14px;
+  font-size: var(--fs-14);
   line-height: 1;
   color: #6b7280;
 }
 .chat-status {
   flex: none;
   padding: 6px 12px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: #b45309;
   background: #fffbeb;
   border-top: 1px solid #fde68a;
@@ -458,7 +652,7 @@ button.btn:disabled {
   margin-right: 4px;
   border: none;
   background: transparent;
-  font-size: 22px;
+  font-size: var(--fs-22);
   line-height: 1;
   color: #4b5563;
   cursor: pointer;
@@ -475,7 +669,7 @@ button.btn:disabled {
   border-radius: 50%;
   background: #dbeafe;
   color: #1e40af;
-  font-size: 14px;
+  font-size: var(--fs-14);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -491,7 +685,7 @@ button.btn:disabled {
 .mini-avatar.top {
   width: 28px;
   height: 28px;
-  font-size: 13px;
+  font-size: var(--fs-13);
 }
 
 .msg-row {
@@ -528,11 +722,11 @@ button.btn:disabled {
 .mini-avatar.big {
   width: 64px;
   height: 64px;
-  font-size: 24px;
+  font-size: var(--fs-24);
 }
 
 .profile-name {
-  font-size: 16px;
+  font-size: var(--fs-16);
   font-weight: 600;
 }
 
@@ -575,13 +769,13 @@ button.btn:disabled {
 }
 
 .crop-title {
-  font-size: 15px;
+  font-size: var(--fs-15);
 }
 
 .crop-stage {
   position: relative;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: var(--radius-12);
   background: #000;
   touch-action: none;
   cursor: grab;
@@ -601,7 +795,7 @@ button.btn:disabled {
 }
 
 .crop-hint {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: #9ca3af;
 }
 
@@ -635,7 +829,7 @@ button.btn:disabled {
   height: 40px;
   min-width: 40px;
   min-height: 40px;
-  font-size: 16px;
+  font-size: var(--fs-16);
 }
 
 /* 顶栏按钮里有头像图片时：去掉蓝底，让图片自己撑满圆形 */
@@ -655,7 +849,7 @@ button.btn:disabled {
 /* ── 设置分类与背景 ───────────────────────────────── */
 .chev {
   color: #9ca3af;
-  font-size: 20px;
+  font-size: var(--fs-20);
   flex: none;
 }
 
@@ -669,7 +863,7 @@ button.btn:disabled {
 .swatch {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   border: 1px solid rgba(0, 0, 0, 0.12);
   cursor: pointer;
 }
@@ -704,7 +898,7 @@ button.btn:disabled {
 .sticker-cell {
   width: 44px;
   height: 44px;
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   overflow: hidden;
   cursor: pointer;
   background: #f3f4f6;
@@ -720,10 +914,10 @@ button.btn:disabled {
   width: 44px;
   height: 44px;
   border: 1px dashed #cbd5e1;
-  border-radius: 8px;
+  border-radius: var(--radius-8);
   background: #fff;
   color: #64748b;
-  font-size: 18px;
+  font-size: var(--fs-18);
   cursor: pointer;
 }
 
@@ -735,7 +929,7 @@ button.btn:disabled {
   width: 88px;
   padding: 6px 8px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: var(--radius-6);
   font: inherit;
 }
 
@@ -756,14 +950,14 @@ button.btn:disabled {
 /* 表情面板顶部提示：常驻一行小字 */
 .sticker-tip {
   flex: 0 0 100%;
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: #9ca3af;
   padding: 0 2px 4px;
 }
 /* chatId：资料页展示 8 位数字，等宽字体便于抄写 */
 .chatid {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 18px;
+  font-size: var(--fs-18);
   letter-spacing: 2px;
   font-weight: 700;
   margin-bottom: 6px;
@@ -774,10 +968,10 @@ button.btn:disabled {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 9px;
+  border-radius: var(--radius-9);
   background: #ef4444;
   color: #fff;
-  font-size: 11px;
+  font-size: var(--fs-11);
   font-weight: 600;
   display: inline-flex;
   align-items: center;
@@ -816,7 +1010,7 @@ button.btn:disabled {
   border: none;
   background: rgba(255, 255, 255, 0.18);
   color: #fff;
-  font-size: 22px;
+  font-size: var(--fs-22);
   line-height: 1;
 }
 .viewer-caption {
@@ -826,10 +1020,168 @@ button.btn:disabled {
   bottom: 18px;
   text-align: center;
   color: rgba(255, 255, 255, 0.75);
-  font-size: 12px;
+  font-size: var(--fs-12);
   padding: 0 24px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 body.viewer-open { overflow: hidden; }
+
+/* ── 未登录时的整屏登录页 ─────────────────────────────── */
+.auth-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 56px 28px 32px;
+  max-width: 420px;
+  margin: 0 auto;
+}
+.auth-logo {
+  font-size: var(--fs-42);
+  font-weight: 700;
+  letter-spacing: 3px;
+  text-align: center;
+  color: var(--accent);
+}
+.auth-title {
+  font-size: var(--fs-17);
+  font-weight: 600;
+  text-align: center;
+  margin-bottom: 10px;
+  color: var(--text);
+}
+.auth-input {
+  width: 100%;
+  padding: 13px 14px;
+  border: none;
+  border-radius: var(--radius-10);
+  background: #f2f2f5;
+  color: var(--text);
+  font-size: var(--fs-15);
+  outline: none;
+}
+.auth-input:focus {
+  background: #eaeaef;
+}
+.auth-submit {
+  margin-top: 6px;
+  padding: 13px;
+  font-size: var(--fs-16);
+  border-radius: var(--radius-10);
+}
+.auth-link {
+  background: none;
+  border: none;
+  color: var(--accent);
+  font-size: var(--fs-14);
+  padding: 6px;
+  cursor: pointer;
+}
+.auth-server {
+  text-align: center;
+  color: var(--muted);
+  font-size: var(--fs-12);
+  margin-top: -6px;
+}
+.auth-error {
+  color: var(--danger);
+  font-size: var(--fs-13);
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* 录音中：按钮变红，给最直接的状态反馈 */
+.voice-btn.recording {
+  background: var(--danger);
+  color: #fff;
+}
+
+/* 待发送语音：录完先试听，点「发送」才发出去 */
+.voice-draft {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  padding: var(--sp-8) var(--sp-12);
+  margin: 0 var(--sp-12) var(--sp-6);
+  border-radius: var(--radius-8);
+  background: var(--panel);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+.voice-draft-play {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  font-size: var(--fs-13);
+  line-height: 1;
+  cursor: pointer;
+}
+.voice-draft-time {
+  flex: 1;
+  font-size: var(--fs-13);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.voice-draft-send {
+  flex: none;
+  padding: 5px 14px;
+  font-size: var(--fs-13);
+}
+.voice-draft-remove {
+  flex: none;
+  padding: 5px 10px;
+  font-size: var(--fs-13);
+}
+
+/* 语音气泡：白底/蓝底两种气泡里都要能看清，所以用中性色 + 强调色 */
+.voice-bubble {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-8);
+  min-width: 150px;
+  padding: 2px 0;
+}
+.voice-play {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.95);
+  color: var(--accent);
+  font-size: var(--fs-13);
+  line-height: 1;
+  cursor: pointer;
+}
+.voice-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+}
+.voice-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.voice-time {
+  flex: none;
+  font-size: var(--fs-11);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 乐观更新的状态提示 */
+.bubble-state {  font-size: var(--fs-11);
+  color: var(--muted);
+  margin-top: 4px;
+}
+.bubble-state.failed {
+  color: var(--danger);
+}

@@ -30,6 +30,7 @@ const LS = {
 
 const TYPING_TIMEOUT_MS = 15_000
 import { archiveKey, pickOlder, splitOverflow } from './archive.mjs'
+import { MAX_DURATION_MS, isVoiceSupported, startRecording } from './voice.mjs'
 
 // 内存里最多保留多少条（超过就归档到 IndexedDB）
 // 调试旋钮：localStorage['pod.debug.maxMessages'] 改成小值就能在几十条时验证归档
@@ -42,6 +43,21 @@ const PERSIST_MESSAGES = Math.min(500, MAX_LOCAL_MESSAGES)
 
 migrateLegacyCache()
 
+/**
+ * 默认中继地址：跟着当前页面的主机名走。
+ * 为什么不能写死 127.0.0.1：手机上 127.0.0.1 指手机自己，
+ * 而中继通常跑在电脑上——用 192.168.x.x 打开的页面，默认就该连那个地址。
+ */
+function defaultRelayUrl() {
+  try {
+    const host = location.hostname || new URL(location.href).hostname
+    if (host) return `http://${host}:8800`
+  } catch {
+    // 拿不到 location（测试环境等）就退回本机
+  }
+  return 'http://127.0.0.1:8800'
+}
+
 const state = {
   tab: 'messages',
   /** 'list' | 'chat' | 'profile' | 'moment-edit' */
@@ -51,8 +67,14 @@ const state = {
   settingsCat: '',
   /** 'me' | 'agent' —— 当前查看的资料页 */
   profileWho: 'agent',
-  server: read(LS.server) || 'http://127.0.0.1:8787',
+  server: read(LS.server) || defaultRelayUrl(),
   token: read(LS.token) || '',
+  /** 中继账号（relay 模式下显示用） */
+  relayAccount: read('pod.relayAccount') || '',
+  /** 中继服务器名（从 /info 读，登录页用来确认连对了服务器） */
+  serverName: '',
+  /** 已经查询过服务器名的地址，避免每次 render 都请求 */
+  serverNameFor: '',
   messages: parse(read(LS.messages), []),
   seq: Number(read(LS.seq) || 0) || 0,
   notes: parse(read(LS.notes), []),
@@ -76,6 +98,21 @@ const state = {
   /** 桥接返回的已登记 chatId 列表（welcome.chats），用于显示"是否已配对" */
   serverChats: null,
   /**
+   * 中继表单草稿。
+   * 为什么要有：setStatus() 会调 render() 整页重建，输入框是新建的——不存草稿就丢了。
+   * 密码只放内存不落盘；地址、账号、昵称可以持久化。
+   */
+  relayDraft: {
+    url: read(LS.server) || defaultRelayUrl(),
+    accountId: read('pod.relayAccount') || '',
+    nickname: read('pod.relayNickname') || '',
+    pass: '',
+    pass2: '',
+    serverPass: '',
+  },
+  /** 中继表单模式：默认登录（老用户直接进），注册是次入口 */
+  relayMode: 'login',
+  /**
    * 联系人（每个对应一个 chatId）。
    * 结构：{ chatId, name, avatar, messages[], seq, draft, unread, lastAt }
    */
@@ -84,6 +121,12 @@ const state = {
   activeChatId: '',
   /** 已上传、等待随下一条消息发出的附件 */
   pending: [],
+  /** 录好但还没发的语音：{ blob, mime, durationMs, url }，发出去或删掉后清空 */
+  pendingVoice: null,
+  /** 群聊待发送的 @ 名单（成员 id 数组），发出去后清空 */
+  pendingMentions: [],
+  /** 群设置里「邀请」面板展开的群号（'' = 收起）；以后要支持按 ID 邀请，先留这个入口 */
+  inviteOpen: '',
   /** 上传中提示 */
   uploading: false,
   /** 安卓原生桥是否可用 */
@@ -111,6 +154,7 @@ const el = {
   tabs: document.getElementById('tabs'),
   avatar: document.getElementById('avatar'),
   back: document.getElementById('back'),
+  menu: document.getElementById('menu'),
 }
 
 // ── 小工具 ────────────────────────────────────────────
@@ -468,7 +512,14 @@ async function clearClientFiles() {
  * 取文件的显示地址：先本地库，没有就下载并保存。
  * 返回 objectURL；失败返回 null（调用方回退到服务端直链）。
  */
-async function resolveFileUrl(id, meta, persist = true) {
+/**
+ * 拿到可显示/可下载的 URL。
+ *
+ * auto=true（图片/视频预览）：只有 ≤ autoSaveLimit 的才存本地，避免自动下载大文件占空间。
+ * auto=false（用户点了文件卡片）：**下载后一律存本地**——点击就是明确要它，
+ * 存下来之后即使中继把文件删了（缓冲过期、消息被挤掉），本地副本还在。
+ */
+async function resolveFileUrl(id, meta, { auto = true } = {}) {
   if (state.fileUrls[id]) return state.fileUrls[id]
   const saved = await getClientFile(id).catch(() => null)
   if (saved?.blob) {
@@ -482,7 +533,8 @@ async function resolveFileUrl(id, meta, persist = true) {
     const blob = await res.blob()
     // 小文件自动存；大文件只给临时 objectURL，等用户明确要下载时再落盘
     const limit = autoSaveLimit()
-    if (persist && limit > 0 && blob.size <= limit) {
+    const shouldSave = auto ? limit > 0 && blob.size <= limit : true
+    if (shouldSave) {
       await saveClientFile(id, blob, { name: meta?.name, mime: meta?.mime })
     }
     const url = URL.createObjectURL(blob)
@@ -705,6 +757,21 @@ function initContacts() {
   persistContacts()
 }
 
+/** 打开会话页（联系人列表点群聊走这里；私聊行点进的是资料页）。 */
+function openChat(contact) {
+  persistMessages()
+  state.pendingMentions = []
+  state.activeChatId = contact.chatId
+  state.messages = contact.messages
+  state.seq = Number(contact.seq) || 0
+  state.draft = contact.draft ?? ''
+  contact.unread = 0
+  persistContacts()
+  navPush()
+  state.view = 'chat'
+  render()
+}
+
 /** 切到某个对话：先把当前对话存回去，再装载目标对话。 */
 function openContact(chatId) {
   const target = state.contacts.find((item) => item.chatId === chatId)
@@ -825,58 +892,15 @@ function persistMessages() {
 }
 
 /** 生成一个没被任何联系人用过的 8 位数字 chatId。 */
-function freshChatId() {
-  const used = new Set(state.contacts.map((item) => item.chatId))
-  let next = ''
-  do {
-    next = String(Math.floor(10000000 + Math.random() * 90000000))
-  } while (used.has(next))
-  return next
-}
-
-/** 新建一个联系人（本地生成 chatId，需要人到桥接设置页登记后才能真正收发）。 */
+/** 新建联系人：号由中继发，桥接那边绑定会话后才能收发。 */
 function addContact(name) {
-  const contact = {
-    chatId: freshChatId(),
-    name: String(name || '').trim() || 'agent',
-    avatar: '',
-    messages: [],
-    seq: 0,
-    draft: '',
-    unread: 0,
-    lastAt: 0,
-  }
-  state.contacts.push(contact)
-  persistContacts()
-  state.activeChatId = contact.chatId
-  state.messages = contact.messages
-  state.seq = 0
-  state.draft = ''
-  state.profileWho = 'agent'
-  navPush()
-  state.view = 'profile'
-  setStatus(`已新建联系人，chatId ${contact.chatId}（去桥接设置页登记后才能收发）`)
-  render()
-  return contact
+  void createRelayContact(name)
+  return null
 }
 
-/** 删除联系人（连同它的本地消息）。 */
+/** 删除联系人：中继软删（号不回收），本地同步移除。 */
 function removeContact(chatId) {
-  const index = state.contacts.findIndex((item) => item.chatId === chatId)
-  if (index < 0) return
-  const [removed] = state.contacts.splice(index, 1)
-  write(contactStorageKey(removed.chatId), '[]')
-  const next = state.contacts[0]
-  state.activeChatId = next?.chatId ?? ''
-  state.messages = next?.messages ?? []
-  state.seq = Number(next?.seq) || 0
-  state.draft = next?.draft ?? ''
-  persistContacts()
-  persistMessages()
-  navReset()
-  state.view = 'list'
-  setStatus('联系人已删除')
-  render()
+  void deleteRelayContact(chatId)
 }
 
 /** 所有联系人合计多少条消息。 */
@@ -909,50 +933,342 @@ function setConn(next) {
   el.conn.className = `conn ${next === 'online' ? 'online' : next === 'offline' ? 'offline' : ''}`
 }
 
-/**
- * 把 fetch 抛出的底层错误包成人能看懂的话。
- * 地址填错时浏览器只会给 "Failed to fetch"，用户完全不知道是地址问题。
- */
-async function requestJson(path, options = {}) {
+
+// ── 中继（V3）──────────────────────────────────────────
+
+/** 中继登录/注册：成功后保存地址 + token + 模式，并重连。 */
+/** 中继登录/注册：登录用账号，注册用昵称（账号由服务器发）。 */
+async function relayLogin({ url, accountId, nickname, password, serverPassword, register }) {
+  const base = String(url).trim().replace(/\/+$/, '')
+  if (!base) throw new Error('请先填中继地址')
+  const path = register ? '/register' : '/login'
+  const payload = register
+    ? { nickname, password, serverPassword: String(serverPassword ?? ''), deviceName: 'Pod App' }
+    : { accountId, password, deviceName: 'Pod App' }
   let res
   try {
-    res = await fetch(`${state.server}${path}`, options)
-  } catch (error) {
-    throw new Error(`无法连接到 ${state.server}（请检查地址、端口与网络）`)
+    res = await fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+  } catch {
+    throw new Error(`连不上中继 ${base}（检查地址与网络）`)
   }
   const body = await res.json().catch(() => null)
-  if (!res.ok || !body?.ok) {
-    const reason = body?.error ?? `HTTP ${res.status}`
-    throw new Error(reason === 'invalid_code' ? '配对码不正确' : reason === 'code_expired' ? '配对码已过期，请重新生成' : reason === 'code_used' ? '配对码已被使用' : reason)
+  if (!body?.ok) throw new Error(body?.message ?? body?.code ?? `HTTP ${res.status}`)
+
+  state.server = base
+  state.token = body.token
+  state.relayAccount = body.accountId
+  write(LS.server, state.server)
+  write(LS.token, state.token)
+  write('pod.relayAccount', state.relayAccount)
+  // 把服务器上的昵称落到本机资料：否则注册完资料页还显示“我”，账号页只有 u1
+  const nick = String(body.nickname ?? '').trim()
+  if (nick) {
+    state.relayDraft.nickname = nick
+    write('pod.relayNickname', nick)
+    if (register || !state.profile.myName || state.profile.myName === '我') {
+      saveProfile({ myName: nick })
+    }
   }
+  await connect()
+  await refreshRelayContacts()
   return body
 }
 
-async function pair(code) {
-  const body = await requestJson('/pair', {
+/** 退出登录：清本机凭据。数据都在中继上，重新登录就能回来。 */
+function relayLogout() {
+  state.token = ''
+  state.relayAccount = ''
+  write(LS.token, '')
+  write('pod.relayAccount', '')
+  if (state.stream) {
+    try {
+      state.stream.abort()
+    } catch {
+      // 忽略
+    }
+    state.stream = null
+  }
+  setConn('offline')
+  setStatus('已退出登录')
+  render()
+}
+
+/** 注销账号流程：密码确认 → 调云端删除 → 清本机 → 回登录页。 */
+async function deleteAccountFlow() {
+  let pwd = ''
+  try {
+    pwd = prompt('注销会删除中继上的账号、联系人和消息，不可恢复。\n输入密码确认：') ?? ''
+  } catch {
+    pwd = ''
+  }
+  if (!pwd) return
+  try {
+    await deleteRelayAccount(pwd)
+    setStatus('账号已注销，本机数据也已清空')
+  } catch (error) {
+    setStatus(error.message)
+  }
+}
+
+/** 注销云端账号：删除中继上的账号、联系人、漫游，并清空本机数据。 */
+async function deleteRelayAccount(password) {
+  const res = await fetch(`${state.server}/account/delete`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ code: String(code).trim(), deviceName: 'Pod App' }),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+    body: JSON.stringify({ password }),
   })
-  state.token = body.token
-  write(LS.token, state.token)
+  const body = await res.json().catch(() => null)
+  if (!body?.ok) throw new Error(body?.message ?? `HTTP ${res.status}`)
+  // 云端已删，本机也清干净，避免下次登录看到残留
+  for (const contact of state.contacts) {
+    write(contactStorageKey(contact.chatId), '[]')
+  }
+  state.contacts = []
+  state.activeChatId = ''
+  state.messages = []
+  persistContacts()
+  persistMessages()
+  relayLogout()
+}
+
+/**
+ * 从 /sync 拉联系人。
+ * 中继是唯一权威：列表只保留中继上有的（旧直连时代的孤儿联系人自然消失），
+ * 本地消息按 chatId 复用，不会因为同步丢历史。
+ */
+async function refreshRelayContacts() {
+  if (!state.token) return
+  try {
+    const res = await fetch(`${state.server}/sync?since_rev=0`, {
+      headers: { authorization: `Bearer ${state.token}` },
+    })
+    const body = await res.json().catch(() => null)
+    if (!body?.ok || !body.doc) return
+    // 账号资料（昵称/头像）以服务器为准
+    applyAccountProfile(body.account ?? body.doc.account)
+
+    const rows = Array.isArray(body.doc.contacts) ? body.doc.contacts : []
+    const cursors = body.doc.cursors ?? {}
+    const existing = new Map(state.contacts.map((item) => [item.chatId, item]))
+
+    const next = []
+    for (const row of rows) {
+      const chatId = String(row.chatId ?? '')
+      if (!chatId) continue
+      const old = existing.get(chatId)
+      if (old) {
+        // 中继不再存会话：只知道这个号「接上了没有」
+        old.bound = Boolean(row.attached)
+        if (row.label) old.name = String(row.label)
+        // 联系人头像以服务器为准；服务器没有而本机有 → 把本机那张推上去
+        const serverAvatar = typeof row.avatar === 'string' ? row.avatar : ''
+        if (serverAvatar) {
+          if (serverAvatar !== old.avatar) old.avatar = serverAvatar
+        } else if (old.avatar) {
+          void pushContactAvatar(chatId, old.avatar)
+        }
+        next.push(old)
+        continue
+      }
+      next.push({
+        chatId,
+        name: String(row.label ?? '').trim() || chatId,
+        avatar: typeof row.avatar === 'string' ? row.avatar : '',
+        messages: [],
+        seq: Number(cursors[chatId]) || 0,
+        draft: '',
+        unread: 0,
+        lastAt: 0,
+        bound: Boolean(row.attached),
+      })
+    }
+
+    // 群聊也当"联系人"存：chatId 是 groupId，kind 区分，这样聊天页/缓存/归档全部复用
+    const groupRows = Array.isArray(body.doc.groups) ? body.doc.groups : []
+    for (const row of groupRows) {
+      const groupId = String(row.groupId ?? '')
+      if (!groupId) continue
+      const old = existing.get(groupId)
+      const members = Array.isArray(row.members) ? row.members : []
+      if (old) {
+        old.kind = 'group'
+        old.members = members
+        if (row.name) old.name = String(row.name)
+        // 群头像以服务器为准；服务器没有而本机有 → 推上去
+        const groupAvatar = typeof row.avatar === 'string' ? row.avatar : ''
+        if (groupAvatar) {
+          if (groupAvatar !== old.avatar) old.avatar = groupAvatar
+        } else if (old.avatar) {
+          void pushGroupProfile(groupId, { avatar: old.avatar })
+        }
+        next.push(old)
+        continue
+      }
+      next.push({
+        chatId: groupId,
+        kind: 'group',
+        name: String(row.name ?? '').trim() || groupId,
+        avatar: typeof row.avatar === 'string' ? row.avatar : '',
+        messages: [],
+        seq: Number(cursors[groupId]) || 0,
+        draft: '',
+        unread: Number(row.unread) || 0,
+        lastAt: 0,
+        members,
+      })
+    }
+
+    const sameIds = next.length === state.contacts.length &&
+      next.every((item, index) => state.contacts[index]?.chatId === item.chatId)
+    state.contacts = next
+    // 当前打开的联系人如果没了（被删/旧数据被清），退回列表页
+    if (!sameIds && !state.contacts.some((item) => item.chatId === state.activeChatId)) {
+      const first = state.contacts[0]
+      state.activeChatId = first?.chatId ?? ''
+      state.messages = first?.messages ?? []
+      state.seq = Number(first?.seq) || 0
+      if (state.view === 'chat') state.view = 'list'
+    }
+    persistContacts()
+    render()
+  } catch {
+    // 拉失败不影响主流程，下次 state 帧再拉
+  }
+}
+
+/** 中继模式：新建联系人（号由中继发，桥接那边绑定会话后才能收发）。 */
+async function createRelayContact(name) {
+  if (!state.relayAccount) {
+    setStatus('先登录中继')
+    return
+  }
+  try {
+    const res = await fetch(`${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/contacts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ label: String(name ?? '').trim() }),
+    })
+    const body = await res.json().catch(() => null)
+    if (!body?.ok) throw new Error(body?.message ?? `HTTP ${res.status}`)
+    setStatus(`已新建联系人，号码 ${body.chatId}；去桥接面板绑定会话后就能收发`)
+    await refreshRelayContacts()
+    const created = state.contacts.find((item) => item.chatId === String(body.chatId))
+    if (created) {
+      state.activeChatId = created.chatId
+      state.messages = created.messages
+      state.seq = Number(created.seq) || 0
+      state.draft = ''
+    }
+    render()
+  } catch (error) {
+    setStatus(error.message)
+    render()
+  }
+}
+
+/** 中继模式：删除联系人（中继软删，号不回收）。 */
+async function deleteRelayContact(chatId) {
+  if (!state.relayAccount) {
+    setStatus('先登录中继')
+    return
+  }
+  try {
+    const res = await fetch(
+      `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/contacts/${encodeURIComponent(chatId)}`,
+      { method: 'DELETE', headers: { authorization: `Bearer ${state.token}` } },
+    )
+    const body = await res.json().catch(() => null)
+    if (!body?.ok) throw new Error(body?.message ?? `HTTP ${res.status}`)
+    const index = state.contacts.findIndex((item) => item.chatId === chatId)
+    if (index >= 0) {
+      const [removed] = state.contacts.splice(index, 1)
+      write(contactStorageKey(removed.chatId), '[]')
+      const next = state.contacts[0]
+      state.activeChatId = next?.chatId ?? ''
+      state.messages = next?.messages ?? []
+      state.seq = Number(next?.seq) || 0
+      state.draft = next?.draft ?? ''
+      persistContacts()
+      persistMessages()
+      navReset()
+      state.view = 'list'
+    }
+    setStatus('联系人已删除')
+    render()
+  } catch (error) {
+    setStatus(error.message)
+    render()
+  }
 }
 
 async function sendText(text, attachments = []) {
-  if (!state.token) throw new Error('尚未配对')
+  if (!state.token) throw new Error('尚未登录')
   const contact = activeContact()
   if (!contact) throw new Error('没有联系人')
   const clientMsgId = `m-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const payload = { clientMsgId, chatId: contact.chatId, text }
-  if (attachments.length > 0) payload.attachments = attachments.map((item) => ({ id: item.id }))
-  const res = await fetch(`${state.server}/send`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
-    body: JSON.stringify(payload),
-  })
-  const body = await res.json().catch(() => null)
-  if (!res.ok || !body?.ok) throw new Error(body?.error ?? `HTTP ${res.status}`)
-  showTyping()
+  const payload = { kind: 'msg', clientMsgId, chatId: contact.chatId, text }
+  // 群聊：结构化 @，不解析正文。只有群成员 id 才发得出去
+  if (contact.kind === 'group' && state.pendingMentions.length > 0) {
+    payload.mentions = state.pendingMentions.slice()
+  }
+  // 附件元信息一起发：中继会补全，但带上更保险（老中继不补的话，其他设备从历史里只看得到 id）
+  if (attachments.length > 0) {
+    payload.attachments = attachments.map((item) => ({
+      id: item.id,
+      name: item.name ?? '',
+      size: item.size ?? 0,
+      mime: item.mime ?? 'application/octet-stream',
+      // 语音消息的时长：录音端记的，中继不解析音频、原样保留
+      ...(Number.isFinite(Number(item.duration)) && item.duration > 0
+        ? { duration: Number(item.duration) }
+        : {}),
+    }))
+  }
+
+  // 本地先渲染（乐观更新）：发出去立刻能看到，失败了再标红。
+  // 服务端不会把自己的消息回推回来——回推只用于同账号的其他设备。
+  const local = {
+    chatId: contact.chatId,
+    seq: 0,
+    role: 'user',
+    text,
+    at: Date.now(),
+    attachments: attachments.map((item) => ({ ...item })),
+    // 本地先显示 @ 谁，否则要等服务器回显才有
+    ...(payload.mentions ? { mentions: payload.mentions.slice() } : {}),
+    clientMsgId,
+    pending: true,
+  }
+  contact.messages.push(local)
+  if (contact.chatId === state.activeChatId) state.messages = contact.messages
+  persistMessages()
+  render()
+
+  try {
+    const res = await fetch(`${state.server}/send`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify(payload),
+    })
+    const body = await res.json().catch(() => null)
+    if (!res.ok || !body?.ok) throw new Error(body?.message ?? body?.error ?? `HTTP ${res.status}`)
+    local.pending = false
+    local.seq = Number(body.seq) || 0
+    persistMessages()
+    render()
+    showTyping()
+  } catch (error) {
+    local.pending = false
+    local.failed = true
+    persistMessages()
+    render()
+    // fetch 失败的原文是 "Failed to fetch"，换成能懂的话
+    throw new Error(error instanceof TypeError ? '网络不可用，消息未发送' : String(error?.message ?? error))
+  }
 }
 
 let typingTimer = null
@@ -1092,9 +1408,8 @@ async function connect() {
     // 只回主对话（private）的缓冲，自己对话的历史就永远补不回来。
     // 补拉**所有联系人**最近 50 条：只补当前对话的话，
     // 断线几秒里别的联系人收到的消息就再也补不回来了（表现为"晚点才突然出现"）。
-    const sinceMap = {}
-    for (const contact of state.contacts) sinceMap[contact.chatId] = 0
-    const since = encodeURIComponent(JSON.stringify(sinceMap))
+    // 中继要 "chatId:seq,chatId:seq"；格式不对就一条都补不回来
+    const since = encodeURIComponent(state.contacts.map((contact) => `${contact.chatId}:0`).join(','))
     const res = await fetch(`${state.server}/events?since=${since}`, {
       headers: { authorization: `Bearer ${state.token}` },
       signal: controller.signal,
@@ -1146,34 +1461,19 @@ function handleSseBlock(block) {
     }
     state.debug.frames += 1
     state.debug.lastFrameAt = Date.now()
-    if (frame.type === 'welcome') {
+    // v1 帧用 type，v2 中继帧用 kind——两种都认
+    const kind = frame.kind ?? frame.type
+    if (kind === 'welcome') {
+      applyAccountProfile(frame.account)
       setConn('online')
-      const mine = activeContact()?.chatId ?? ''
-      if (Array.isArray(frame.chats)) {
-        state.serverChats = frame.chats.map((row) => String(row.chatId))
-      }
-      if (mine && !chatRegistered(mine)) {
-        state.status = `这个 chatId（${mine}）还没在桥接设置里登记，消息发不出去`
-      }
-      // 重启判断只看**自己这个对话**的 seq（V2 每个 chatId 各自一条数轴）
-      const own = Array.isArray(frame.chats) ? frame.chats.find((row) => String(row.chatId) === mine) : null
-      const serverSeq = own ? Number(own.lastSeq) || 0 : Number(frame.lastSeq) || 0
-      // 只有"服务端确实有编号、而且比本地小"才是桥接重启/编号回退；
-      // serverSeq === 0 表示这个对话在桥接那边还没发过消息（例如刚配对新 chatId），
-      // 这时清空缓存会把升级前的历史一起删掉，只需要把本地水位归零。
-      if (Number.isFinite(serverSeq) && serverSeq === 0 && state.seq > 0) {
-        state.seq = 0
-      } else if (Number.isFinite(serverSeq) && serverSeq < state.seq) {
-        // 服务端 seq 比本地小 = 桥接重启过，它的编号从 1 重新开始。
-        // 本地缓存里同样有 1、2、3… 的旧消息，新消息会被当成"重复"丢掉，
-        // 所以必须把本地缓存一起清掉，重新收。
-        clearAllMessages()
-        state.status = '连接已重置，本地缓存已清空'
-      }
       render()
-    } else if (frame.type === 'msg') {
+      void refreshRelayContacts()
+    } else if (kind === 'msg') {
       applyMessage(frame.message)
-    } else if (frame.type === 'closed') {
+    } else if (kind === 'state') {
+      // 中继侧状态变了（绑定/联系人），拉一次
+      void refreshRelayContacts()
+    } else if (kind === 'closed') {
       clearTyping()
       setConn('offline')
       state.status = `连接已断开（${frame.reason ?? '未知原因'}），点「重新连接」`
@@ -1205,6 +1505,89 @@ function autoSaveLimit() {
 function saveProfile(patch) {
   state.profile = { ...state.profile, ...patch }
   write('pod.profile', JSON.stringify(state.profile))
+  // 只推送这次真正改动的字段：改头像不该顺带把昵称覆盖成默认值
+  const touchesAccount =
+    Object.prototype.hasOwnProperty.call(patch, 'myName') ||
+    Object.prototype.hasOwnProperty.call(patch, 'myAvatar')
+  if (touchesAccount) void pushAccountProfile(patch)
+}
+
+/** 把本机改动的资料字段推到中继（只传 patch 里有的键，避免互相覆盖）。 */
+async function pushAccountProfile(patch = {}) {
+  if (!state.token || !state.relayAccount) return
+  const payload = {}
+  if (Object.prototype.hasOwnProperty.call(patch, 'myName')) payload.nickname = state.profile.myName || ''
+  if (Object.prototype.hasOwnProperty.call(patch, 'myAvatar')) payload.avatar = state.profile.myAvatar || ''
+  if (Object.keys(payload).length === 0) return
+  try {
+    const res = await fetch(`${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/profile`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify(payload),
+    })
+    const body = await res.json().catch(() => null)
+    if (!body?.ok) {
+      setStatus(`资料同步失败：${body?.message ?? `HTTP ${res.status}`}`)
+    }
+  } catch {
+    // 离线时忽略，下次保存资料会再同步
+  }
+}
+
+/** 把群资料（群名/群头像）推到中继；失败不打断本地操作。 */
+async function pushGroupProfile(groupId, patch) {
+  if (!state.token || !state.relayAccount || !groupId) return
+  const payload = {}
+  if (Object.prototype.hasOwnProperty.call(patch, 'name')) payload.name = patch.name
+  if (Object.prototype.hasOwnProperty.call(patch, 'avatar')) payload.avatar = patch.avatar || ''
+  if (Object.keys(payload).length === 0) return
+  try {
+    const res = await fetch(
+      `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups/${encodeURIComponent(groupId)}/profile`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+        body: JSON.stringify(payload),
+      },
+    )
+    const body = await res.json().catch(() => null)
+    if (!body?.ok) setStatus(`群资料同步失败：${body?.message ?? `HTTP ${res.status}`}`)
+    return body
+  } catch {
+    // 离线时忽略，下次保存再推
+  }
+}
+
+/** 把联系人（agent）头像推到中继；失败不打断本地操作。 */
+async function pushContactAvatar(chatId, avatar) {
+  if (!state.token || !state.relayAccount || !chatId) return
+  try {
+    await fetch(`${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/contacts/${encodeURIComponent(chatId)}/profile`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ avatar: avatar || '' }),
+    })
+  } catch {
+    // 离线时忽略，下次同步会再推
+  }
+}
+
+/** 用服务器返回的账号资料覆盖本机（登录/重连时调用）。 */
+function applyAccountProfile(account) {
+  if (!account || typeof account !== 'object') return
+  const nick = String(account.nickname ?? '').trim()
+  const avatar = typeof account.avatar === 'string' ? account.avatar : ''
+  // 服务器还没有头像、本机有 → 把本机那张推上去（换设备前设置的头像不至于丢）
+  if (!avatar && state.profile.myAvatar) {
+    void pushAccountProfile({ myAvatar: state.profile.myAvatar })
+  }
+  const patch = {}
+  if (nick && nick !== state.profile.myName) patch.myName = nick
+  if (avatar && avatar !== (state.profile.myAvatar || '')) patch.myAvatar = avatar
+  if (Object.keys(patch).length === 0) return
+  state.profile = { ...state.profile, ...patch }
+  write('pod.profile', JSON.stringify(state.profile))
+  render()
 }
 
 /**
@@ -1222,11 +1605,153 @@ function avatarNode(source, name, extraClass = '') {
   return node
 }
 
+/** 未登录时的整屏登录 / 注册页（像 QQ：没登录就进不了主界面）。 */
+function renderAuthGate() {
+  const draft = state.relayDraft
+  const register = state.relayMode === 'register'
+
+  // 查一下服务器名：登录前能确认自己连对了服务器（多台中继时有用）
+  if (draft.url && state.serverNameFor !== draft.url) {
+    const target = draft.url.replace(/\/+$/, '')
+    state.serverNameFor = target
+    void fetch(`${target}/info`)
+      .then((res) => res.json())
+      .then((body) => {
+        if (body?.name && state.serverNameFor === target) {
+          state.serverName = String(body.name)
+          render()
+        }
+      })
+      .catch(() => {
+        // 连不上就算了，点登录时会给出明确错误
+      })
+  }
+
+  const urlInput = makeNode('input', {
+    class: 'auth-input',
+    type: 'text',
+    value: draft.url,
+    placeholder: '服务器地址，如 http://127.0.0.1:8800',
+  })
+  const identInput = makeNode('input', {
+    class: 'auth-input',
+    type: 'text',
+    value: register ? draft.nickname : draft.accountId,
+    placeholder: register ? '昵称（随便起，可重复）' : '账号（如 u1）',
+  })
+  const passInput = makeNode('input', {
+    class: 'auth-input',
+    type: 'password',
+    value: draft.pass,
+    placeholder: register ? '设置密码（至少 8 位）' : '密码',
+  })
+  const pass2Input = makeNode('input', {
+    class: 'auth-input',
+    type: 'password',
+    value: draft.pass2,
+    placeholder: '再输一次密码',
+  })
+  const serverPassInput = makeNode('input', {
+    class: 'auth-input',
+    type: 'password',
+    value: draft.serverPass,
+    placeholder: '服务器密码（服务器没设就留空）',
+  })
+
+  // 输入即写草稿：setStatus → render 之后表单不会清空
+  urlInput.addEventListener('input', () => { draft.url = urlInput.value })
+  identInput.addEventListener('input', () => {
+    if (register) draft.nickname = identInput.value
+    else draft.accountId = identInput.value
+  })
+  passInput.addEventListener('input', () => { draft.pass = passInput.value })
+  pass2Input.addEventListener('input', () => { draft.pass2 = pass2Input.value })
+  serverPassInput.addEventListener('input', () => { draft.serverPass = serverPassInput.value })
+
+  const submit = async () => {
+    try {
+      // 注册：先做本地校验，别把不一致的密码发出去
+      if (register) {
+        if (String(draft.pass ?? '').length < 8) return setStatus('密码至少 8 位')
+        if (draft.pass !== draft.pass2) return setStatus('两次输入的密码不一致')
+      }
+      setStatus(register ? '正在注册…' : '正在登录…')
+      const body = await relayLogin({
+        url: draft.url,
+        accountId: draft.accountId.trim(),
+        nickname: draft.nickname.trim(),
+        password: draft.pass,
+        serverPassword: draft.serverPass,
+        register,
+      })
+      draft.pass = ''
+      draft.pass2 = ''
+      draft.serverPass = ''
+      draft.accountId = body.accountId
+      write('pod.relayAccount', body.accountId)
+      if (register && draft.nickname) write('pod.relayNickname', draft.nickname.trim())
+      if (register) {
+        try {
+          alert(`欢迎来到 Pod！\n\n你的账号：${body.accountId}\n\n这是唯一的登录凭证，请记下来——换设备登录要用它。`)
+        } catch {
+          // WebView 可能禁用 alert，资料页里也能看到账号
+        }
+      }
+      setStatus(register ? `注册成功，账号 ${body.accountId}` : '')
+    } catch (error) {
+      setStatus(error.message)
+    }
+  }
+
+  el.view.append(
+    makeNode('div', { class: 'auth-page' },
+      makeNode('div', { class: 'auth-logo', text: 'Pod' }),
+      makeNode('div', { class: 'auth-title', text: register ? '欢迎注册 Pod' : '登录 Pod' }),
+      state.serverName
+        ? makeNode('div', { class: 'auth-server', text: `服务器：${state.serverName}` })
+        : null,
+      urlInput,
+      identInput,
+      passInput,
+      register ? pass2Input : null,
+      register ? serverPassInput : null,
+      makeNode('button', { class: 'btn primary auth-submit', onclick: submit }, register ? '立即注册' : '登 录'),
+      makeNode('button', {
+        class: 'auth-link',
+        onclick: () => {
+          state.relayMode = register ? 'login' : 'register'
+          state.status = ''
+          render()
+        },
+      }, register ? '已有账号，去登录' : '没有账号？去注册'),
+      state.status ? makeNode('div', { class: 'auth-error', text: state.status }) : null,
+    ),
+  )
+}
+
 function render() {
+  // 未登录 = 整屏登录页（像 QQ）；登录后才有 tab 和顶栏
+  if (!state.token) {
+    if (el.tabs) el.tabs.hidden = true
+    if (el.back) el.back.hidden = true
+    if (el.avatar) el.avatar.hidden = true
+    if (el.conn) el.conn.hidden = true
+    if (el.title) el.title.textContent = ''
+    el.view.classList.remove('no-pad')
+    el.view.replaceChildren()
+    renderAuthGate()
+    return
+  }
+  if (el.tabs) el.tabs.hidden = false
+  if (el.avatar) el.avatar.hidden = false
+  if (el.conn) el.conn.hidden = false
   // 聊天页的顶栏代表"这个对话"：显示 agent 的名称与头像，并提供返回
   const inChat = state.view === 'chat'
+  // 会话设置页也用聊天页的顶栏（返回 + 标题），但不显示右上角菜单
+  const canBack = inChat || state.view === 'chat-settings' || state.view === 'group-create' || state.view === 'group-files'
   el.view.classList.toggle('no-pad', inChat)
-  if (el.back) el.back.hidden = !inChat
+  if (el.back) el.back.hidden = !canBack
+  if (el.menu) el.menu.hidden = !inChat
   // 聊天页顶栏代表"这个对话"：名字/头像必须取当前联系人，不能用全局 profile.agent*
   // （否则切到第二个联系人时，顶栏还挂着第一个的）
   const headerContact = activeContact()
@@ -1251,6 +1776,9 @@ function render() {
 
 
   if (state.view === 'chat') return renderChat()
+  if (state.view === 'chat-settings') return renderChatSettings()
+  if (state.view === 'group-create') return renderGroupCreate()
+  if (state.view === 'group-files') return renderGroupFiles()
   if (state.view === 'profile') return renderProfile()
   if (state.view === 'moment-edit') return renderMomentEditor()
 
@@ -1415,17 +1943,107 @@ window.__podBack = () => {
   return navBack()
 }
 
+/** 秒数 → m:ss */
+function fmtDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0))
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+}
+
+/**
+ * 语音气泡：播放/暂停 + 进度条 + 时长。
+ *
+ * 音频本体走文件通道（和图片一样），首次点播放时才下载。
+ * 时长优先用消息里带的值（录音端记的），音频元数据加载好之后以实际为准。
+ */
+function voiceBubble(attachment) {
+  const hintTotal = Math.max(0, Number(attachment.duration) || 0)
+  const audio = makeNode('audio', { preload: 'none' })
+  const button = makeNode('button', { type: 'button', class: 'voice-play', text: '▶' })
+  const fill = makeNode('div', { class: 'voice-fill' })
+  const bar = makeNode('div', { class: 'voice-bar' }, fill)
+  const label = makeNode('span', { class: 'voice-time', text: fmtDuration(hintTotal) })
+  let objectUrl = ''
+  let playing = false
+
+  function currentTotal() {
+    return Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : hintTotal
+  }
+
+  function sync() {
+    const total = currentTotal()
+    const cur = playing ? audio.currentTime || 0 : 0
+    fill.style.width = total > 0 ? `${Math.min(100, (cur / total) * 100)}%` : '0%'
+    label.textContent = fmtDuration(playing ? cur : total)
+  }
+
+  async function ensureSource() {
+    if (objectUrl) return true
+    // 点播放 = 用户明确要听：auto=false，下载后一定存本地
+    const local = await resolveFileUrl(attachment.id, attachment, { auto: false })
+    if (!local) {
+      setStatus('语音已过期（中继上已删除）')
+      return false
+    }
+    objectUrl = local
+    audio.src = local
+    return true
+  }
+
+  button.addEventListener('click', async () => {
+    if (playing) {
+      audio.pause()
+      playing = false
+      button.textContent = '▶'
+      sync()
+      return
+    }
+    if (!(await ensureSource())) return
+    try {
+      await audio.play()
+      playing = true
+      button.textContent = '⏸'
+    } catch {
+      setStatus('播放失败（格式可能不受支持）')
+    }
+  })
+
+  audio.addEventListener('timeupdate', () => { if (playing) sync() })
+  audio.addEventListener('ended', () => {
+    playing = false
+    button.textContent = '▶'
+    try { audio.currentTime = 0 } catch {}
+    sync()
+  })
+
+  // 点进度条跳转
+  bar.addEventListener('click', (event) => {
+    if (!objectUrl) return
+    const total = currentTotal()
+    if (!(total > 0)) return
+    const rect = bar.getBoundingClientRect()
+    if (!rect.width) return
+    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
+    try { audio.currentTime = ratio * total } catch {}
+    sync()
+  })
+
+  return makeNode('div', { class: 'voice-bubble' }, button, bar, label, audio)
+}
+
 /** 把一条消息里的附件渲染成节点：图片内联（含 GIF，浏览器原生播放），其它是文件卡片。 */
 function attachmentNodes(attachments, persist = true) {
   const list = Array.isArray(attachments) ? attachments : []
   return list.map((attachment) => {
     const url = fileUrl(attachment)
-    const isImage = String(attachment.mime ?? '').startsWith('image/')
+    const mime = String(attachment.mime ?? '')
+    // 语音单独渲染成播放条，不当文件卡片
+    if (mime.startsWith('audio/')) return voiceBubble(attachment)
+    const isImage = mime.startsWith('image/')
     if (isImage) {
       const img = makeNode('img', { alt: attachment.name ?? '', loading: 'lazy' })
       // 先给一个服务端直链兜底，再异步换成已保存到本地的副本
       img.src = url
-      void resolveFileUrl(attachment.id, attachment, persist).then((localUrl) => {
+      void resolveFileUrl(attachment.id, attachment, { auto: persist }).then((localUrl) => {
         if (localUrl) img.src = localUrl
       })
       // 不用 <a href>：WebView 里那是一次页面导航（历史多一页、返回键会重载 SPA），
@@ -1457,7 +2075,7 @@ function attachmentNodes(attachments, persist = true) {
         return
       }
       void (async () => {
-        const localUrl = await resolveFileUrl(attachment.id, attachment, true)
+        const localUrl = await resolveFileUrl(attachment.id, attachment, { auto: false })
         card.dataset.saved = '1'
         const link = makeNode('a', { href: localUrl || url, download: attachment.name ?? 'file' })
         document.body.append(link)
@@ -1470,13 +2088,29 @@ function attachmentNodes(attachments, persist = true) {
 }
 
 /** 气泡内容：文本在上、附件在下。 */
-function bubbleNodes(message) {
+function bubbleNodes(message, contact = null) {
   const nodes = []
+  // 群聊：把结构化 mentions 显示出来，否则只看正文根本不知道 @ 了谁
+  const mentions = Array.isArray(message.mentions) ? message.mentions : []
+  if (mentions.length > 0) {
+    const members = contact?.kind === 'group' && Array.isArray(contact.members) ? contact.members : []
+    const nameOf = (id) => {
+      const found = members.find((member) => String(member.type === 'account' ? member.accountId ?? '' : member.chatId ?? '') === String(id))
+      return String(found?.name ?? '').trim() || String(id)
+    }
+    nodes.push(
+      makeNode('div', { class: 'bubble-mentions' },
+        ...mentions.map((id) => makeNode('span', { class: 'mention-tag', text: `@${nameOf(id)}` }))),
+    )
+  }
   const text = String(message.text ?? '').trim()
   if (text) nodes.push(makeNode('div', { class: 'bubble-text', text }))
   // 自己发的文件不留本地副本（原件还在原处），只缓存收到的
   const attachments = attachmentNodes(message.attachments, true)
   if (attachments.length > 0) nodes.push(makeNode('div', { class: 'attach-list' }, ...attachments))
+  // 乐观更新的两种状态：发送中 / 发送失败（失败点气泡可重发）
+  if (message.pending) nodes.push(makeNode('div', { class: 'bubble-state', text: '发送中…' }))
+  if (message.failed) nodes.push(makeNode('div', { class: 'bubble-state failed', text: '⚠ 发送失败' }))
   return nodes
 }
 
@@ -1517,16 +2151,26 @@ function getImagePicker() {
   return picker
 }
 
+/** 单个文件上限：和服务端 fileMaxBytes 一致（先在本机拦住，别白传一遍） */
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
 async function uploadFiles(fileList) {
   if (!state.token) {
-    setStatus('尚未配对')
+    setStatus('尚未登录')
     return
   }
   const files = Array.from(fileList ?? [])
   if (files.length === 0) return
+  const tooBig = files.find((f) => f.size > MAX_UPLOAD_BYTES)
+  if (tooBig) {
+    setStatus(`${tooBig.name} 超过 100 MB 上限`)
+    return
+  }
   state.uploading = true
   state.status = `上传中：${files[0].name}`
   render()
+  const scopeChat = activeContact()
+  const fileScope = scopeChat?.kind === 'group' ? `group:${scopeChat.chatId}` : `chat:${scopeChat?.chatId ?? ''}`
   try {
     for (const file of files) {
       const res = await fetch(`${state.server}/upload`, {
@@ -1534,15 +2178,19 @@ async function uploadFiles(fileList) {
         headers: {
           authorization: `Bearer ${state.token}`,
           'x-file-name': encodeURIComponent(file.name),
+          // 归属：中继按这个决定文件跟谁一起过期（私聊 / 群聊）
+          ...(scopeChat?.chatId ? { 'x-file-scope': fileScope } : {}),
           'content-type': file.type || 'application/octet-stream',
         },
         body: file,
       })
       const body = await res.json().catch(() => null)
       if (!res.ok || !body?.ok) {
-        throw new Error(body?.error === 'file_too_large'
-          ? `${file.name} 超过上限（${body.maxMB ?? '?'} MB）`
-          : `${file.name} 上传失败：${body?.error ?? res.status}`)
+        // 中继用 code，旧桥接用 error，两种都认
+        const code = body?.code ?? body?.error
+        throw new Error(code === 'too_large'
+          ? `${file.name} 超过服务器上限`
+          : `${file.name} 上传失败：${code ?? res.status}`)
       }
       // 发出的文件也留一份：浏览器记不住你当初选的路径，不留就只能在联网时回取。
       // 大文件跳过，避免成倍占空间。
@@ -1558,6 +2206,138 @@ async function uploadFiles(fileList) {
     state.uploading = false
     render()
   }
+}
+
+/**
+ * 录完的语音：先传到中继，再作为「带 duration 的附件消息」发出。
+ *
+ * 本地也存一份（录音是转瞬即逝的东西，不存就再也拿不回来）。
+ */
+async function sendVoice({ blob, mime, durationMs }) {
+  if (!state.token) {
+    setStatus('尚未登录')
+    return
+  }
+  if (!blob || blob.size === 0) {
+    setStatus('录音是空的，没发出去')
+    return
+  }
+  const seconds = Math.max(0.1, Math.round(durationMs / 100) / 10)
+  const type = mime || 'audio/webm'
+  const name = `voice-${Math.round(seconds)}s.webm`
+  try {
+    setStatus('语音发送中…')
+    const res = await fetch(`${state.server}/upload`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${state.token}`,
+        'x-file-name': encodeURIComponent(name),
+        'content-type': type,
+      },
+      body: blob,
+    })
+    const body = await res.json().catch(() => null)
+    if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+    void saveClientFile(body.id, blob, { name, mime: type }).catch(() => {})
+    await sendText('', [{ id: body.id, name, size: blob.size, mime: type, duration: seconds }])
+    setStatus('')
+  } catch (error) {
+    setStatus(`语音发送失败：${error.message}`)
+  }
+}
+
+/**
+ * 录音状态放模块级：render() 会重建整页，闭包里的状态活不过一次重绘。
+ * 这里的状态必须跨重绘存活，否则第二次点会当成"重新开始"。
+ */
+const voiceSession = { starting: null, handle: null, busy: false, startedAt: 0 }
+/** 当前渲染出来的计时节点；onTick 直接改它的文本，不触发 render */
+let voiceTickEl = null
+
+function voiceRecording() {
+  return Boolean(voiceSession.starting || voiceSession.handle)
+}
+
+function updateVoiceTick() {
+  if (!voiceTickEl) return
+  if (!voiceRecording()) return
+  const ms = voiceSession.startedAt ? Date.now() - voiceSession.startedAt : 0
+  voiceTickEl.textContent = `录音中 ${fmtDuration(ms / 1000)}…再点一次结束`
+}
+
+async function startVoice() {
+  if (!isVoiceSupported()) {
+    setStatus('当前环境不支持录音（需要 HTTPS 或 localhost）')
+    return
+  }
+  voiceSession.busy = true
+  voiceSession.startedAt = Date.now()
+  try {
+    // 必须在点击回调的调用栈里直接起录（Safari/iOS 要求 getUserMedia 处于用户手势中）
+    const pending = startRecording({
+      maxMs: MAX_DURATION_MS,
+      onTick: () => updateVoiceTick(),   // 不调 setStatus：那会重绘整页，闪烁就是这么来的
+    })
+    voiceSession.starting = pending
+    const handle = await pending
+    voiceSession.handle = handle ?? null
+    render()   // 按钮变 ■、计时节点出现（只这一次重绘）
+  } catch (error) {
+    voiceSession.starting = null
+    voiceSession.handle = null
+    setStatus(error?.message ?? '录音失败')
+  } finally {
+    voiceSession.busy = false
+  }
+}
+
+/** 结束当前录音；cancel=true 表示丢弃（不走待发送区）。 */
+async function stopVoice({ cancel = false } = {}) {
+  const pending = voiceSession.starting
+  const handle = voiceSession.handle
+  voiceSession.starting = null
+  voiceSession.handle = null
+  voiceSession.busy = true
+  voiceTickEl = null
+  try {
+    if (cancel) {
+      if (handle) handle.cancel()
+      else if (pending) (await pending)?.cancel()
+      setStatus('')
+      render()
+      return
+    }
+    const target = handle ?? (pending ? await pending : null)
+    if (!target) { render(); return }
+    const result = await target.stop()
+    if (!result) { render(); return }
+    // 太短的录音多半是误触（点了一下马上又点）
+    if (result.durationMs < 500) {
+      setStatus('录音太短，已丢弃')
+      render()
+      return
+    }
+    if (state.pendingVoice?.url) URL.revokeObjectURL(state.pendingVoice.url)
+    state.pendingVoice = {
+      blob: result.blob,
+      mime: result.mime,
+      durationMs: result.durationMs,
+      url: URL.createObjectURL(result.blob),
+    }
+    setStatus('')
+    render()
+  } finally {
+    voiceSession.busy = false
+  }
+}
+
+async function toggleVoice() {
+  if (voiceSession.busy) return        // 收尾中，忽略
+  if (voiceRecording()) {
+    await stopVoice()
+    return
+  }
+  await startVoice()
 }
 
 /** 表情面板：点击即发；长按/右键删除。 */
@@ -1621,6 +2401,527 @@ function renderStickerPanel() {
   return panel
 }
 
+/** 删掉某个对话在归档库里的全部消息（归档按 `chatId|seq` 做键）。 */
+async function deleteArchivedMessages(chatId) {
+  if (!('indexedDB' in window)) return
+  try {
+    const db = await openArchiveDb()
+    const prefix = String(chatId)
+    const range = IDBKeyRange.bound(`${prefix}|`, `${prefix}|~`, false, false)
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(MESSAGE_STORE, 'readwrite')
+      const store = tx.objectStore(MESSAGE_STORE)
+      const request = store.openCursor(range)
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return
+        cursor.delete()
+        cursor.continue()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch (error) {
+    state.debug.lastError = `archive-clear: ${error?.message ?? error}`
+  }
+}
+
+/**
+ * 清空一个对话的本机消息。
+ *
+ * 刻意**不重置 seq**：清掉水位的话，重连时会从 0 把服务端 7 天内的漫游再拉回来，
+ * 用户会觉得"清了又自己长出来"。保留水位 = 只删本地已存的，新消息照常接着收。
+ * 文件库、动态、服务端漫游都不动。
+ */
+async function clearChatMessages(contact) {
+  contact.messages = []
+  contact.unread = 0
+  if (state.activeChatId === contact.chatId) {
+    state.messages = contact.messages
+    state.seq = Number(contact.seq) || 0
+  }
+  persistContacts()
+  persistMessages()
+  await deleteArchivedMessages(contact.chatId)
+}
+
+/** 群成员变更：加人 / 移除 / 解散（都只有群主能调，中继会校验）。 */
+async function addGroupMembers(groupId, chatIds) {
+  const res = await fetch(
+    `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups/${encodeURIComponent(groupId)}/members`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ members: chatIds }),
+    },
+  )
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+  await refreshRelayContacts()
+  setStatus('已加入群')
+  render()
+}
+
+async function removeGroupMember(groupId, memberId) {
+  const res = await fetch(
+    `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`,
+    { method: 'DELETE', headers: { authorization: `Bearer ${state.token}` } },
+  )
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+  await refreshRelayContacts()
+  setStatus('已移出群')
+  render()
+}
+
+async function dissolveGroup(groupId) {
+  const res = await fetch(
+    `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups/${encodeURIComponent(groupId)}`,
+    { method: 'DELETE', headers: { authorization: `Bearer ${state.token}` } },
+  )
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+  state.activeChatId = ''
+  state.view = 'list'
+  await refreshRelayContacts()
+  setStatus('群已解散')
+  render()
+}
+
+/** 会话设置页：对话信息 + 清空本对话缓存。 */
+function renderChatSettings() {
+  const contact = activeContact()
+  if (!contact) {
+    state.view = 'list'
+    render()
+    return
+  }
+  const display = chatDisplay(contact)
+  const count = (contact.messages ?? []).length
+  const attached = contact.bound !== undefined ? Boolean(contact.bound) : chatRegistered(contact.chatId)
+  el.view.append(
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'label' }, '对话'),
+      makeNode('div', { class: 'hint' }, `${contact.name || 'agent'} · ${contact.chatId}`),
+      makeNode('div', { class: 'hint' }, attached ? '已接到桥接，可以收发。' : '还没接到桥接（在 DSH 面板里选一个会话接入）。'),
+    ),
+    // 群资料：群名 + 群头像（只有群主能改，改完同步给所有成员）
+    ...(contact.kind === 'group'
+      ? [(() => {
+          const nameInput = makeNode('input', {
+            class: 'auth-input',
+            type: 'text',
+            value: contact.name || '',
+            placeholder: '群名',
+          })
+          return makeNode('div', { class: 'section' },
+            makeNode('div', { class: 'label' }, '群资料'),
+            makeNode('div', { class: 'profile-head' },
+              makeNode('div', {
+                class: 'profile-avatar',
+                onclick: () => {
+                  pickImage((dataUrl) => {
+                    contact.avatar = dataUrl
+                    persistContacts()
+                    void pushGroupProfile(contact.chatId, { avatar: dataUrl })
+                    setStatus('群头像已更新')
+                    render()
+                  })
+                },
+              }, avatarNode(contact.avatar || '', contact.name || '群', 'big')),
+              makeNode('div', { class: 'profile-meta' },
+                makeNode('div', { class: 'profile-name', text: contact.name || contact.chatId }),
+                makeNode('div', { class: 'hint' }, '点击头像更换群头像'))),
+            makeNode('div', { class: 'hint' }, '只有群主能改；改动会同步给所有成员。'),
+            nameInput,
+            makeNode('div', { class: 'actions' },
+              makeNode('button', {
+                class: 'btn primary',
+                onclick: async () => {
+                  const next = nameInput.value.trim()
+                  if (!next) {
+                    setStatus('群名不能为空')
+                    return
+                  }
+                  setStatus('正在保存群资料…')
+                  const body = await pushGroupProfile(contact.chatId, { name: next })
+                  if (body?.ok) {
+                    contact.name = body.name || next
+                    persistContacts()
+                    setStatus('群资料已保存')
+                    render()
+                  }
+                },
+              }, '保存群资料'),
+            ),
+          )
+        })()]
+      : []),
+    ...(contact.kind === 'group'
+      ? [(() => {
+          const members = Array.isArray(contact.members) ? contact.members : []
+          const isOwner = true   // 中继目前只允许群主账号；非群主的按钮会被 403 拒绝并显示原因
+          const memberIds = new Set(
+            members.map((m) => String(m.type === 'account' ? m.accountId ?? '' : m.chatId ?? '')),
+          )
+          const candidates = state.contacts.filter(
+            (item) => item.kind !== 'group' && !memberIds.has(String(item.chatId)),
+          )
+          return makeNode('div', { class: 'section' },
+            makeNode('div', { class: 'label' }, `成员（${members.length}）`),
+            ...(members.length > 0
+              ? members.map((member) => {
+                  const id = String(member.type === 'account' ? member.accountId ?? '' : member.chatId ?? '')
+                  const isAccount = member.type === 'account'
+                  return makeNode('div', { class: 'member-row' },
+                    makeNode('span', { class: 'member-name' },
+                      `${isAccount ? '人' : 'agent'} · ${member.name || id}`),
+                    isAccount
+                      ? makeNode('span', { class: 'hint' }, '群主')
+                      : (isOwner
+                          ? makeNode('button', {
+                              class: 'btn tiny',
+                              onclick: () => {
+                                if (!confirm(`把「${member.name || id}」移出群？`)) return
+                                void removeGroupMember(contact.chatId, id).catch((error) => {
+                                  setStatus(`移除失败：${error.message}`)
+                                  render()
+                                })
+                              },
+                            }, '移除')
+                          : null))
+                })
+              : [makeNode('div', { class: 'hint' }, '成员信息还没同步下来。')]),
+            state.inviteOpen === contact.chatId
+              ? makeNode('div', { class: 'section invite-panel' },
+                  makeNode('div', { class: 'label' }, '邀请成员'),
+                  candidates.length > 0
+                    ? makeNode('div', { class: 'actions wrap' },
+                        ...candidates.map((item) => makeNode('button', {
+                          class: 'btn tiny',
+                          onclick: () => {
+                            void addGroupMembers(contact.chatId, [item.chatId]).catch((error) => {
+                              setStatus(`加入失败：${error.message}`)
+                              render()
+                            })
+                          },
+                        }, `+ ${item.name || item.chatId}`)))
+                    : makeNode('div', { class: 'hint' }, '暂无可邀请成员（以后可以按 ID 邀请）'),
+                )
+              : null,
+            makeNode('div', { class: 'actions' },
+              makeNode('button', {
+                class: 'btn',
+                onclick: () => {
+                  state.inviteOpen = state.inviteOpen === contact.chatId ? '' : contact.chatId
+                  render()
+                },
+              }, state.inviteOpen === contact.chatId ? '收起邀请' : '邀请'),
+            ),
+          )
+        })()]
+      : []),
+    // 云端群文件：独立一栏，放在成员与缓存之间
+    ...(contact.kind === 'group'
+      ? [makeNode('div', { class: 'section' },
+          makeNode('div', { class: 'label' }, '云端群文件'),
+          makeNode('div', { class: 'hint' }, '文件存在中继上，固定 30 天过期；不跟聊天消息条数走。'),
+          makeNode('div', { class: 'hint' }, '单文件 100 MB、单群 500 MB；群成员都能下载。'),
+          makeNode('div', { class: 'actions' },
+            makeNode('button', {
+              class: 'btn',
+              onclick: () => {
+                navPush()
+                state.view = 'group-files'
+                render()
+              },
+            }, '打开云端群文件'),
+          ),
+        )]
+      : []),
+    // 显示开关：只影响渲染，不改消息本身，也不参与同步
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'label' }, '显示'),
+      // 群聊不提供「正在输入」开关：群聊里本来就不显示
+      contact.kind === 'group'
+        ? null
+        : makeNode('label', { class: 'check-row' },
+            makeNode('input', {
+              type: 'checkbox',
+              ...(display.typing ? { checked: 'checked' } : {}),
+              onchange: (event) => setChatDisplay(contact, 'typing', Boolean(event.target.checked)),
+            }),
+            makeNode('span', { text: '显示“正在输入”指示（…）' })),
+      makeNode('label', { class: 'check-row' },
+        makeNode('input', {
+          type: 'checkbox',
+          ...(display.avatars ? { checked: 'checked' } : {}),
+          onchange: (event) => setChatDisplay(contact, 'avatars', Boolean(event.target.checked)),
+        }),
+        makeNode('span', { text: '气泡旁显示头像' })),
+    ),
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'label' }, '缓存'),
+      makeNode('div', { class: 'hint' }, `本机保存了 ${count} 条；往上滚更早的会从归档里读。`),
+      makeNode('div', { class: 'hint' }, '只清本机的消息和归档，**不动文件库、动态、服务端漫游**。'),
+      makeNode('div', { class: 'actions' },
+        makeNode('button', {
+          class: 'btn',
+          onclick: async () => {
+            const ok = confirm(
+              `清空「${contact.name || contact.chatId}」的本机消息？\n\n` +
+              `将删除本机保存的 ${count} 条，删除后本机无法恢复。\n` +
+              '文件库、动态、服务端漫游都不受影响。',
+            )
+            if (!ok) return
+            await clearChatMessages(contact)
+            setStatus('本对话缓存已清空')
+            render()
+          },
+        }, '清空本对话缓存'),
+      ),
+    ),
+    // 解散群聊：危险操作单独一栏放最下面
+    ...(contact.kind === 'group'
+      ? [makeNode('div', { class: 'section' },
+          makeNode('div', { class: 'label' }, '解散群聊'),
+          makeNode('div', { class: 'hint' }, '群会从所有人列表里消失；群里的消息按保留期自然过期，文件库不受影响。'),
+          makeNode('div', { class: 'actions' },
+            makeNode('button', {
+              class: 'btn',
+              onclick: () => {
+                if (!confirm(`解散「${contact.name || contact.chatId}」？\n\n群会从所有人列表里消失，群消息按保留期自然过期。`)) return
+                void dissolveGroup(contact.chatId).catch((error) => {
+                  setStatus(`解散失败：${error.message}`)
+                  render()
+                })
+              },
+            }, '解散群聊'),
+          ),
+        )]
+      : []),
+    makeNode('div', { class: 'status', text: state.status }),
+  )
+}
+
+/** 建群页：群名 + 勾选要拉进来的 agent。 */
+function renderGroupCreate() {
+  const candidates = state.contacts.filter((item) => item.kind !== 'group')
+  const nameInput = makeNode('input', { class: 'auth-input', placeholder: '群名（例如：三个臭皮匠）' })
+  const boxes = candidates.map((contact) => ({
+    contact,
+    box: makeNode('input', { type: 'checkbox', value: contact.chatId }),
+  }))
+  el.view.append(
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'label' }, '群名'),
+      nameInput,
+      makeNode('div', { class: 'label' }, '拉哪些 agent 进来'),
+      ...(boxes.length > 0
+        ? boxes.map(({ contact, box }) =>
+            makeNode('label', { class: 'check-row' },
+              box,
+              makeNode('span', { text: `${contact.name || contact.chatId}（${contact.chatId}）` })))
+        : [makeNode('div', { class: 'hint' }, '还没有联系人，先去「私聊」建一个。')]),
+      makeNode('div', { class: 'hint' }, '群号由中继分配（g 开头）；建好后再到 DSH 面板把群号接到会话。'),
+      makeNode('div', { class: 'actions' },
+        makeNode('button', {
+          class: 'btn primary',
+          onclick: async () => {
+            const name = String(nameInput.value || '').trim()
+            if (!name) {
+              setStatus('群名不能为空')
+              render()
+              return
+            }
+            const members = boxes.filter((item) => item.box.checked).map((item) => item.contact.chatId)
+            if (members.length === 0) {
+              setStatus('至少选一个 agent')
+              render()
+              return
+            }
+            await createGroup(name, members)
+          },
+        }, '创建群聊'),
+      ),
+    ),
+    makeNode('div', { class: 'status', text: state.status }),
+  )
+}
+
+/** 建群：中继发群号，成员是已存在的 chatId。 */
+async function createGroup(name, memberChatIds) {
+  if (!state.relayAccount) {
+    setStatus('先登录中继')
+    render()
+    return
+  }
+  try {
+    const res = await fetch(`${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ name, members: memberChatIds }),
+    })
+    const body = await res.json().catch(() => null)
+    if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+    await refreshRelayContacts()
+    // 建完直接进这个群：刷新一次列表是为了拿到中继同步下来的群名和成员，
+    // 但视图留在群里，否则用户刚建完就被弹回联系人页，以为失败了。
+    const created = state.contacts.find((item) => item.chatId === body.groupId)
+    if (created) {
+      openChat(created)
+      setStatus(`群已创建：${body.groupId}`)
+      render()
+      return
+    }
+    setStatus(`群已创建：${body.groupId}`)
+    state.view = 'list'
+    render()
+  } catch (error) {
+    setStatus(`创建失败：${error.message}`)
+    render()
+  }
+}
+
+/** 云端群文件：列表 + 上传 + 下载 + 删除（不跟消息条数走，固定 30 天过期）。 */
+async function renderGroupFiles() {
+  const contact = activeContact()
+  if (!contact || contact.kind !== 'group') {
+    state.view = 'list'
+    render()
+    return
+  }
+  const groupId = contact.chatId
+  const base = `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups/${encodeURIComponent(groupId)}/files`
+  const box = makeNode('div', { class: 'section' },
+    makeNode('div', { class: 'label' }, '云端群文件'),
+    makeNode('div', { class: 'hint' }, '文件存在中继上，固定 30 天过期；不占消息条数额度。'),
+  )
+  el.view.append(box, makeNode('div', { class: 'status', text: state.status }))
+
+  const uploadBtn = makeNode('button', {
+    class: 'btn primary',
+    onclick: () => {
+      const picker = makeNode('input', { type: 'file', multiple: 'true', class: 'file-picker' })
+      picker.addEventListener('change', async () => {
+        const files = Array.from(picker.files ?? [])
+        picker.remove()
+        if (files.length === 0) return
+        for (const file of files) {
+          setStatus(`上传中：${file.name}`)
+          render()
+          try {
+            const res = await fetch(base, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${state.token}`,
+                'x-file-name': encodeURIComponent(file.name),
+                'content-type': file.type || 'application/octet-stream',
+              },
+              body: file,
+            })
+            const body = await res.json().catch(() => null)
+            if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+          } catch (error) {
+            setStatus(`上传失败（${file.name}）：${error.message}`)
+            render()
+            return
+          }
+        }
+        setStatus('已上传')
+        render()
+      })
+      document.body.append(picker)
+      picker.click()
+    },
+  }, '上传文件')
+
+  let files = []
+  let usedBytes = 0
+  let quotaBytes = 0
+  try {
+    const res = await fetch(base, { headers: { authorization: `Bearer ${state.token}` } })
+    const body = await res.json().catch(() => null)
+    if (body?.ok) {
+      files = Array.isArray(body.files) ? body.files : []
+      usedBytes = Number(body.usedBytes) || 0
+      quotaBytes = Number(body.quotaBytes) || 0
+    } else {
+      box.append(makeNode('div', { class: 'hint' }, `读取失败：${body?.code ?? res.status}`))
+    }
+  } catch (error) {
+    box.append(makeNode('div', { class: 'hint' }, `读取失败：${error.message}`))
+  }
+
+  box.append(
+    makeNode('div', { class: 'hint' },
+      quotaBytes > 0 ? `已用 ${fmtSize(usedBytes)} / ${fmtSize(quotaBytes)}` : `已用 ${fmtSize(usedBytes)}`),
+    makeNode('div', { class: 'actions' }, uploadBtn),
+  )
+
+  if (files.length === 0) {
+    box.append(makeNode('div', { class: 'hint' }, '还没有云端文件。'))
+    return
+  }
+
+  for (const file of files) {
+    const url = `${base}/${encodeURIComponent(file.id)}?token=${encodeURIComponent(state.token)}`
+    box.append(
+      makeNode('div', { class: 'file-row' },
+        makeNode('div', { class: 'file-main' },
+          makeNode('div', { class: 'file-name', text: file.name || file.id }),
+          makeNode('div', { class: 'hint', text: `${fmtSize(file.size)} · ${expiryText(file.expiresAt)}` })),
+        makeNode('a', { class: 'btn tiny', href: url, download: file.name || 'file' }, '下载'),
+        makeNode('button', {
+          class: 'btn tiny',
+          onclick: async () => {
+            if (!confirm(`删除云端文件「${file.name || file.id}」？`)) return
+            try {
+              const res = await fetch(`${base}/${encodeURIComponent(file.id)}`, {
+                method: 'DELETE',
+                headers: { authorization: `Bearer ${state.token}` },
+              })
+              const body = await res.json().catch(() => null)
+              if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+              setStatus('已删除')
+              render()
+            } catch (error) {
+              setStatus(`删除失败：${error.message}`)
+              render()
+            }
+          },
+        }, '删除'),
+      ),
+    )
+  }
+}
+
+/** 云端文件剩余时间：不足一天显示小时。 */
+function expiryText(expiresAt) {
+  const left = Number(expiresAt) - Date.now()
+  if (!Number.isFinite(left) || left <= 0) return '已过期'
+  const days = Math.floor(left / 86_400_000)
+  if (days >= 1) return `${days} 天后过期`
+  const hours = Math.max(1, Math.floor(left / 3_600_000))
+  return `${hours} 小时后过期`
+}
+
+/**
+ * 每个对话的显示开关（只存本机，不参与同步）。
+ * 默认都显示；关掉后不改消息数据，只是不渲染。
+ */
+function chatDisplay(contact) {
+  const d = contact?.display ?? {}
+  return { typing: d.typing !== false, avatars: d.avatars !== false }
+}
+
+/** 改一个显示开关：只存本机，不影响同步和消息本身。 */
+function setChatDisplay(contact, key, value) {
+  contact.display = { ...chatDisplay(contact), [key]: value }
+  persistContacts()
+  render()
+}
+
 function renderChat() {
   // 渲染前先记住视口：重建 DOM 会丢掉滚动位置。
   // stick=true（原本就在底部）→ 跟到底；否则恢复到原位，别把正在翻历史的用户弹回去。
@@ -1639,43 +2940,69 @@ function renderChat() {
   // 它们在时间轴上会插错位置，所以渲染层再拦一道。
   const contact = activeContact()
   const chatId = contact?.chatId ?? ''
+  const display = chatDisplay(contact)
   const visible = state.messages.filter((item) => String(item.chatId ?? '') === chatId)
   for (const message of visible) {
+    const sender = message.sender && typeof message.sender === 'object' ? message.sender : null
+    const senderId = String(sender?.id ?? '')
+    // 群聊里"谁说的"由 sender 决定；私聊沿用 role（user=我，agent=对方）
+    const mine = senderId
+      ? senderId === String(state.relayAccount ?? '')
+      : message.role === 'user'
     const cls =
-      message.role === 'agent' ? 'bubble them' : message.role === 'user' ? 'bubble me' : 'bubble system'
+      message.role === 'system' ? 'bubble system' : mine ? 'bubble me' : 'bubble them'
     if (message.role === 'system') {
-      list.append(makeNode('div', { class: cls }, ...bubbleNodes(message)))
+      list.append(makeNode('div', { class: cls }, ...bubbleNodes(message, contact)))
     } else {
-      const mine = message.role === 'user'
-      const who = mine ? state.profile.myAvatar : contact?.avatar || ''
-      const whoName = mine ? state.profile.myName : contact?.name || 'agent'
+      const isGroup = contact?.kind === 'group'
+      // 群聊：非自己的气泡按发送者 chatId 找联系人头像；找不到再用群头像（别所有人都用群头像）
+      const senderContact = isGroup && !mine && senderId
+        ? state.contacts.find((item) => item.kind !== 'group' && String(item.chatId) === senderId)
+        : null
+      const who = mine
+        ? state.profile.myAvatar
+        : (isGroup ? senderContact?.avatar || '' : contact?.avatar || '')
+      const whoName = mine
+        ? state.profile.myName
+        : (isGroup
+            ? String(sender?.name ?? '') || senderContact?.name || ''
+            : contact?.name || 'agent') || 'agent'
+      const showName = isGroup && !mine && Boolean(sender?.name)
       list.append(
-        makeNode('div', { class: `msg-row ${mine ? 'mine' : 'theirs'}` },
-          makeNode('div', {
-            class: 'avatar-hit',
-            onclick: () => {
-              state.profileWho = mine ? 'me' : 'agent'
-              navPush()
-              state.view = 'profile'
-              render()
-            },
-          }, avatarNode(who, whoName || 'A', 'bubble')),
-          makeNode('div', { class: cls }, ...bubbleNodes(message))),
+        makeNode('div', { class: `msg-row ${mine ? 'mine' : 'theirs'}${display.avatars ? '' : ' no-avatar'}` },
+          ...(display.avatars
+            ? [makeNode('div', {
+                class: 'avatar-hit',
+                onclick: () => {
+                  state.profileWho = mine ? 'me' : 'agent'
+                  navPush()
+                  state.view = 'profile'
+                  render()
+                },
+              }, avatarNode(who, whoName || 'A', 'bubble'))]
+            : []),
+          makeNode('div', { class: 'msg-body' },
+            ...(showName ? [makeNode('div', { class: 'msg-sender', text: whoName })] : []),
+            makeNode('div', { class: cls }, ...bubbleNodes(message, contact)))),
       )
     }
   }
-  if (state.typing) {
+  // 群聊不显示「正在输入」：群里无法预期谁会回、谁先回，那个指示只是假象
+  const showTyping = state.typing && display.typing && contact?.kind !== 'group'
+  if (showTyping) {
     list.append(
-      makeNode('div', { class: 'msg-row theirs' },
-        makeNode('div', { class: 'avatar-hit' },
-          avatarNode(contact?.avatar || '', contact?.name || 'agent', 'bubble')),
+      makeNode('div', { class: `msg-row theirs${display.avatars ? '' : ' no-avatar'}` },
+        ...(display.avatars
+          ? [makeNode('div', { class: 'avatar-hit' },
+              avatarNode(contact?.avatar || '', contact?.name || 'agent', 'bubble'))]
+          : []),
         makeNode('div', { class: 'bubble them typing' },
           makeNode('span', { class: 'dot' }),
           makeNode('span', { class: 'dot' }),
           makeNode('span', { class: 'dot' }))),
     )
   }
-  if (visible.length === 0 && !state.typing) {
+  if (visible.length === 0 && !showTyping) {
     list.append(makeNode('div', { class: 'empty', text: '发一条试试' }))
   }
 
@@ -1710,6 +3037,24 @@ function renderChat() {
   photoBtn.title = '发送图片'
   photoBtn.addEventListener('click', () => getImagePicker().click())
 
+  // 点击切换录音：点一下开始，再点一下结束；录好的进待发送区，试听后自己点发送。
+  //
+  // 状态存在模块级 voiceSession 里，**不能放在这个函数的闭包里**：
+  // onTick / setStatus 都会触发 render()，整页重建后闭包里的状态就没了，
+  // 于是第二次点会当成"重新开始"，计时也会因为每轮重建而乱闪。
+  const recording = voiceRecording()
+  const voiceBtn = makeNode(
+    'button',
+    { class: `attach voice-btn${recording ? ' recording' : ''}` },
+    recording ? '■' : '🎤',
+  )
+  voiceBtn.title = recording ? '点击结束录音' : '点击开始录音'
+  voiceBtn.addEventListener('click', () => { void toggleVoice() })
+  // 计时节点：由 onTick 直接改文本，不触发重绘
+  const voiceTick = recording ? makeNode('div', { class: 'chat-status' }) : null
+  voiceTickEl = voiceTick
+  if (voiceTick) updateVoiceTick()
+
   // 待发送附件：可以逐个移除
   const pendingBar = state.pending.length > 0
     ? makeNode('div', { class: 'pending-bar' },
@@ -1725,16 +3070,99 @@ function renderChat() {
             }, '×'))))
     : null
 
+  // 群聊：@ 谁 —— 点一下切换。协议收的是 mentions 数组，正文里的 @名字 只是显示
+  const groupMembers = contact?.kind === 'group' && Array.isArray(contact.members) ? contact.members : []
+  const mentionBar = groupMembers.length > 0
+    ? makeNode('div', { class: 'mention-bar' },
+        makeNode('span', { class: 'mention-hint', text: '@' }),
+        ...groupMembers.map((member) => {
+          const id = String(member.type === 'account' ? member.accountId ?? '' : member.chatId ?? '')
+          if (!id) return makeNode('span')
+          const isMe = member.type === 'account' && id === String(state.relayAccount ?? '')
+          const on = state.pendingMentions.includes(id)
+          const chip = makeNode('button', {
+            class: `mention-chip${on ? ' on' : ''}`,
+            type: 'button',
+          }, member.name || id)
+          if (isMe) chip.disabled = true
+          chip.addEventListener('click', () => {
+            if (isMe) return
+            const index = state.pendingMentions.indexOf(id)
+            if (index >= 0) state.pendingMentions.splice(index, 1)
+            else state.pendingMentions.push(id)
+            render()
+          })
+          return chip
+        }))
+    : null
+
+  // 待发送语音：录好了先给你听，点「发送」才真正发出去（不用怕松手就发错）
+  const pendingVoiceBar = state.pendingVoice
+    ? (() => {
+        const voice = state.pendingVoice
+        const seconds = Math.max(0.1, Math.round(voice.durationMs / 100) / 10)
+        const audio = makeNode('audio', { src: voice.url, preload: 'metadata' })
+        const playBtn = makeNode('button', { class: 'voice-draft-play', type: 'button', text: '▶' })
+        playBtn.addEventListener('click', async () => {
+          if (audio.paused) {
+            try {
+              await audio.play()
+              playBtn.textContent = '⏸'
+            } catch {
+              setStatus('试听失败（格式可能不受支持）')
+            }
+          } else {
+            audio.pause()
+            playBtn.textContent = '▶'
+          }
+        })
+        audio.addEventListener('ended', () => {
+          playBtn.textContent = '▶'
+          try { audio.currentTime = 0 } catch {}
+        })
+        return makeNode('div', { class: 'voice-draft' },
+          playBtn,
+          makeNode('span', { class: 'voice-draft-time', text: fmtDuration(seconds) }),
+          makeNode('button', {
+            class: 'btn primary voice-draft-send',
+            type: 'button',
+            onclick: async () => {
+              const current = state.pendingVoice
+              if (!current) return
+              state.pendingVoice = null
+              if (current.url) URL.revokeObjectURL(current.url)
+              render()
+              await sendVoice(current)
+            },
+          }, '发送'),
+          makeNode('button', {
+            class: 'btn voice-draft-remove',
+            type: 'button',
+            onclick: () => {
+              const current = state.pendingVoice
+              if (current?.url) URL.revokeObjectURL(current.url)
+              state.pendingVoice = null
+              render()
+            },
+          }, '×'),
+          audio,
+        )
+      })()
+    : null
+
   wrapper.append(
     list,
     // 上传/失败提示显示在聊天页本身，否则用户看不到任何反馈。
     // 注意：Node.append(null) 会插入字符串 "null"，所以用展开过滤而不是传 null。
     ...(state.status ? [makeNode('div', { class: 'chat-status', text: state.status })] : []),
+    ...(voiceTick ? [voiceTick] : []),
     ...(pendingBar ? [pendingBar] : []),
+    ...(mentionBar ? [mentionBar] : []),
+    ...(pendingVoiceBar ? [pendingVoiceBar] : []),
     ...(state.stickerPanel ? [renderStickerPanel()] : []),
     // 输入框独占一行；工具按钮放它下面一行，避免挤压输入区域
     makeNode('div', { class: 'chat-input' }, input, sendBtn),
-    makeNode('div', { class: 'chat-toolbar' }, stickerBtn, attachBtn, photoBtn),
+    makeNode('div', { class: 'chat-toolbar' }, stickerBtn, attachBtn, photoBtn, voiceBtn),
   )
   el.view.append(wrapper)
   // 滚到底：图片/头像加载完高度还会变，只滚一次会"停在半路"，
@@ -1763,10 +3191,10 @@ async function submitDraft() {
   state.pending = []
   try {
     await sendText(text, attachments)
+    state.pendingMentions = []
     state.status = ''
   } catch (error) {
-    state.status = `发送失败：${error.message}`
-    // 失败时把内容还回输入区，别让用户重打
+    // 气泡里已经标红「发送失败」，底部不再重复提示；内容还回输入区
     state.pending = attachments
     state.draft = text
   }
@@ -1774,8 +3202,17 @@ async function submitDraft() {
 }
 
 function renderContacts() {
-  for (const contact of state.contacts) {
-    const registered = chatRegistered(contact.chatId)
+  const privates = state.contacts.filter((item) => item.kind !== 'group')
+  const groups = state.contacts.filter((item) => item.kind === 'group')
+  if (privates.length > 0) {
+    el.view.append(makeNode('div', { class: 'group-head', text: '私聊' }))
+  }
+  for (const contact of privates) {
+    // 中继只知道「这个号接上了没有」（attached），不知道接到哪个会话
+    const attached = contact.bound !== undefined
+      ? Boolean(contact.bound)
+      : chatRegistered(contact.chatId)
+    const boundLabel = attached ? '已接入' : '未接入'
     el.view.append(
       makeNode(
         'div',
@@ -1798,12 +3235,39 @@ function renderContacts() {
           makeNode('div', { class: 'row-title', text: contact.name || 'agent' }),
           makeNode('div', {
             class: 'row-sub',
-            text: `${contact.chatId} · ${registered ? '已登记' : '未登记'}`,
+            text: `${contact.chatId} · ${boundLabel}`,
           }),
         ),
         makeNode('div', { class: 'chev', text: '›' }),
       ),
     )
+  }
+
+  if (groups.length > 0) {
+    el.view.append(makeNode('div', { class: 'group-head', text: '群聊' }))
+    for (const group of groups) {
+      const memberCount = Array.isArray(group.members) ? group.members.length : 0
+      el.view.append(
+        makeNode(
+          'div',
+          {
+            class: 'row',
+            onclick: () => openChat(group),
+          },
+          avatarNode(group.avatar, group.name || '群', 'row'),
+          makeNode(
+            'div',
+            { class: 'row-main' },
+            makeNode('div', { class: 'row-title', text: group.name || '群聊' }),
+            makeNode('div', {
+              class: 'row-sub',
+              text: `${group.chatId} · ${memberCount} 位成员`,
+            }),
+          ),
+          makeNode('div', { class: 'chev', text: '›' }),
+        ),
+      )
+    }
   }
 
   el.view.append(
@@ -1817,6 +3281,14 @@ function renderContacts() {
             addContact(name)
           },
         }, '新建联系人'),
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            navPush()
+            state.view = 'group-create'
+            render()
+          },
+        }, '新建群聊'),
       ),
       makeNode('div', { class: 'hint' },
         '每个联系人有自己的 chatId，需要在桥接设置页登记之后才能收发消息。'),
@@ -2055,6 +3527,7 @@ function renderProfile() {
               } else if (contact) {
                 contact.avatar = dataUrl
                 persistContacts()
+                if (contact.kind !== 'group') void pushContactAvatar(contact.chatId, dataUrl)
               }
               setStatus('头像已更新')
             })
@@ -2097,6 +3570,7 @@ function renderProfile() {
                 if (contact) {
                   contact.avatar = ''
                   persistContacts()
+                  if (contact.kind !== 'group') void pushContactAvatar(contact.chatId, '')
                 }
                 setStatus('已清除头像')
               },
@@ -2119,7 +3593,14 @@ function renderProfile() {
           makeNode(
             'div',
             { class: 'section' },
-            makeNode('div', { class: 'hint' }, '昵称与头像只存在本机，不会上传。'),
+            makeNode('div', { class: 'label' }, '账号'),
+            makeNode('div', { class: 'chatid' }, state.relayAccount || '未登录'),
+            makeNode('div', { class: 'hint' }, '这是登录唯一凭证。换设备时用它 + 密码登录；昵称只是显示用，可以重复。'),
+          ),
+          makeNode(
+            'div',
+            { class: 'section' },
+            makeNode('div', { class: 'hint' }, '我的昵称与头像只存在本机，不随账号同步。'),
           ),
         ]
       : [
@@ -2129,7 +3610,7 @@ function renderProfile() {
             makeNode('div', { class: 'label' }, 'chatId'),
             makeNode('div', { class: 'chatid' }, contact?.chatId ?? ''),
             makeNode('div', { class: 'hint' },
-              '把这个 8 位数字填到桥接设置页对应的会话那一行（桥接不会自动知道它）。'),
+              '在 DSH 面板「Pod 桥接」里填这个号 + 选一个会话；绑定后手机就能收发。'),
             makeNode('div', { class: 'actions' },
               makeNode('button', {
                 class: 'btn',
@@ -2146,12 +3627,12 @@ function renderProfile() {
             'div',
             { class: 'section' },
             makeNode('div', { class: 'label' }, '状态'),
-            makeNode('div', { class: 'hint' }, `连接：${state.conn === 'online' ? '已连接' : '未连接'}`),
+            makeNode('div', { class: 'hint' }, `中继连接：${state.conn === 'online' ? '已连接' : '未连接'}`),
             makeNode('div', { class: 'hint' },
-              contact && chatRegistered(contact.chatId)
-                ? '这个 chatId 已在桥接里登记。'
-                : '这个 chatId 还没在桥接设置里登记。'),
-            makeNode('div', { class: 'hint' }, '昵称与头像只存在本机，不会上传。'),
+              contact && (contact.bound !== undefined ? contact.bound : chatRegistered(contact.chatId))
+                ? '这个联系人已接到桥接，可以收发。'
+                : '这个联系人还没接到桥接（在 DSH 面板里选一个会话接入）。'),
+            makeNode('div', { class: 'hint' }, '昵称与头像只存在本机；新建联系人时填的昵称会作为备注存到中继。'),
           ),
         ]),
     makeNode(
@@ -2280,8 +3761,8 @@ function renderMomentEditor() {
 
 // ── 设置：分类首页 + 各分类页 ──────────────────────────
 const SETTINGS_CATS = [
-  { id: 'account', name: '账号与配对', desc: '服务器地址、配对、连接状态' },
-  { id: 'appearance', name: '外观', desc: '昵称、头像、聊天背景' },
+  { id: 'account', name: '账号与连接', desc: '中继地址、账号、连接状态' },
+  { id: 'appearance', name: '资料与外观', desc: '昵称、头像、聊天背景' },
   { id: 'message', name: '消息与通知', desc: '推送开关、测试通知' },
   { id: 'storage', name: '文件与缓存', desc: '文件库、缓存、占用与清理' },
   { id: 'about', name: '关于', desc: '版本、协议、存储位置' },
@@ -2355,14 +3836,120 @@ function renderSettingsCategory() {
   return renderSettingsAbout()
 }
 
+/** 中继区块：设置页两套渲染函数共用（分类页与旧版整页）。 */
+function relaySection() {
+  // 已登录时不显示地址和输入框：这里只做账号管理，登录在门禁页做
+  if (state.relayAccount) {
+    return makeNode(
+      'div',
+      { class: 'section' },
+      makeNode('div', { class: 'label' }, '账号'),
+      makeNode('div', { class: 'hint' },
+        `已登录：${state.relayAccount}${(read('pod.relayNickname') || '').trim() ? `（${read('pod.relayNickname').trim()}）` : ''}`),
+      makeNode(
+        'div',
+        { class: 'actions' },
+        makeNode('button', { class: 'btn', onclick: () => relayLogout() }, '退出登录'),
+        makeNode('button', { class: 'btn', onclick: () => void deleteAccountFlow() }, '注销账号'),
+      ),
+      makeNode('div', { class: 'hint' }, '「注销账号」会删除服务器上的账号、联系人和消息，不可恢复。'),
+    )
+  }
+  const draft = state.relayDraft
+  const register = state.relayMode === 'register'
+
+  const urlInput = makeNode('input', { type: 'text', value: draft.url, placeholder: 'http://127.0.0.1:8800' })
+  const identInput = makeNode('input', {
+    type: 'text',
+    value: register ? draft.nickname : draft.accountId,
+    placeholder: register ? '昵称（随便起，可重复）' : '账号（如 u1）',
+  })
+  const passInput = makeNode('input', { type: 'password', value: draft.pass, placeholder: '密码（至少 8 位）' })
+  const pass2Input = makeNode('input', { type: 'password', value: draft.pass2, placeholder: '再输一次密码' })
+  const serverPassInput = makeNode('input', { type: 'password', value: draft.serverPass, placeholder: '服务器密码（服务器没设就留空）' })
+
+  // 每次输入都写进草稿：这样 setStatus → render 之后表单还是原样
+  urlInput.addEventListener('input', () => { draft.url = urlInput.value })
+  identInput.addEventListener('input', () => {
+    if (register) draft.nickname = identInput.value
+    else draft.accountId = identInput.value
+  })
+  passInput.addEventListener('input', () => { draft.pass = passInput.value })
+  pass2Input.addEventListener('input', () => { draft.pass2 = pass2Input.value })
+  serverPassInput.addEventListener('input', () => { draft.serverPass = serverPassInput.value })
+
+  const submit = async () => {
+    try {
+      // 注册：先做本地校验，别把不一致的密码发出去
+      if (register) {
+        if (String(draft.pass ?? '').length < 8) return setStatus('密码至少 8 位')
+        if (draft.pass !== draft.pass2) return setStatus('两次输入的密码不一致')
+      }
+      setStatus(register ? '正在注册…' : '正在登录中继…')
+      const body = await relayLogin({
+        url: draft.url,
+        accountId: draft.accountId.trim(),
+        nickname: draft.nickname.trim(),
+        password: draft.pass,
+        serverPassword: draft.serverPass,
+        register,
+      })
+      draft.pass = ''
+      draft.pass2 = ''
+      draft.serverPass = ''
+      draft.accountId = body.accountId
+      write('pod.relayAccount', body.accountId)
+      if (draft.nickname) write('pod.relayNickname', draft.nickname.trim())
+      if (register) {
+        try {
+          alert(`欢迎来到 Pod！\n\n你的账号：${body.accountId}\n\n这是唯一的登录凭证，请记下来——换设备登录要用它。`)
+        } catch {
+          // WebView 可能禁用 alert，状态栏里也会显示
+        }
+      }
+      setStatus(register ? `注册成功，账号 ${body.accountId}` : `已登录，账号 ${body.accountId}`)
+    } catch (error) {
+      // 只更新提示，不重建表单；输入内容在 draft 里，不会丢
+      setStatus(error.message)
+    }
+  }
+
+  return makeNode(
+    'div',
+    { class: 'section' },
+    makeNode('div', { class: 'label' }, register ? '注册新账号' : '登录'),
+    makeNode('div', { class: 'hint' }, state.relayAccount
+      ? `已登录：${state.server} · 账号 ${state.relayAccount}`
+      : register
+        ? '填服务器地址、昵称和密码；注册后服务器分配一个账号（如 u1），它是登录唯一凭证。'
+        : '填服务器地址、账号（u1 这种）和密码。'),
+    urlInput,
+    identInput,
+    passInput,
+    register ? pass2Input : null,
+    register ? serverPassInput : null,
+    makeNode(
+      'div',
+      { class: 'actions' },
+      makeNode('button', { class: 'btn primary', onclick: submit }, register ? '注册' : '登录'),
+      makeNode('button', {
+        class: 'btn',
+        onclick: () => {
+          state.relayMode = register ? 'login' : 'register'
+          render()
+        },
+      }, register ? '已有账号' : '新注册'),
+    ),
+    makeNode('div', { class: 'hint' }, '密码只存在服务器；本机只保存账号和登录凭证。'),
+  )
+}
+
 function renderSettingsAccount() {
-  const serverInput = makeNode('input', { type: 'text', value: state.server })
-  const codeInput = makeNode('input', { type: 'text', placeholder: '6 位配对码' })
   el.view.append(
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '连接状态'),
-      makeNode('div', { class: 'hint' }, `连接：${state.conn === 'online' ? '已连接' : state.conn === 'connecting' ? '连接中…' : '未连接'}`),
-      makeNode('div', { class: 'hint' }, state.token ? '凭证：已配对' : '凭证：尚未配对'),
+      makeNode('div', { class: 'hint' }, `中继连接：${state.conn === 'online' ? '已连接' : state.conn === 'connecting' ? '连接中…' : '未连接'}`),
+      makeNode('div', { class: 'hint' }, state.token ? '凭证：已登录' : '凭证：尚未登录'),
       makeNode('div', { class: 'actions' },
         makeNode('button', {
           class: 'btn',
@@ -2373,53 +3960,42 @@ function renderSettingsAccount() {
         }, '重新连接'),
       ),
     ),
+    relaySection(),
     makeNode('div', { class: 'section' },
-      makeNode('div', { class: 'label' }, '服务器地址'),
-      serverInput,
+      makeNode('div', { class: 'label' }, '重置本机'),
+      makeNode('div', { class: 'hint' }, '清掉地址、凭证、联系人、消息，回到第一次打开的状态。**中继上的账号和数据不会被删。**'),
       makeNode('div', { class: 'actions' },
         makeNode('button', {
           class: 'btn',
-          onclick: () => {
-            const next = serverInput.value.trim().replace(/\/+$/, '')
-            if (!/^https?:\/\/[^\s]+$/i.test(next)) {
-              setStatus('地址格式不对，应形如 http://192.168.1.10:8787')
-              return
-            }
-            state.server = next
-            write(LS.server, next)
-            setStatus('服务器已保存')
-          },
-        }, '保存地址'),
-      ),
-    ),
-    makeNode('div', { class: 'section' },
-      makeNode('div', { class: 'label' }, '配对'),
-      codeInput,
-      makeNode('div', { class: 'actions' },
-        makeNode('button', {
-          class: 'btn primary',
           onclick: async () => {
-            try {
-              await pair(codeInput.value)
-              setStatus('配对成功')
-              await connect()
-            } catch (error) {
-              setStatus(`配对失败：${error.message}`)
-            }
-          },
-        }, '配对'),
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
+            if (!confirm('清空本机全部数据？中继上的账号不受影响。')) return
+            // 内存先清，避免 reload 前有任何异步把旧数据写回去
+            state.contacts = []
+            state.messages = []
+            state.activeChatId = ''
             state.token = ''
-            write(LS.token, '')
-            setStatus('已清除本机凭证')
-            setConn('offline')
+            state.relayAccount = ''
+            try {
+              localStorage.clear()
+              sessionStorage.clear()
+            } catch {
+              // 隐私模式下可能失败，仍然刷新
+            }
+            // IndexedDB 里的归档和文件库也清掉，否则重置后还能翻出旧东西
+            try {
+              if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+                const dbs = await indexedDB.databases()
+                for (const db of dbs ?? []) {
+                  if (db?.name) indexedDB.deleteDatabase(db.name)
+                }
+              }
+            } catch {
+              // 老浏览器没有 databases()，跳过
+            }
+            location.reload()
           },
-        }, '忘记凭证'),
+        }, '清空本机数据'),
       ),
-      makeNode('div', { class: 'hint' },
-        '「忘记凭证」只删除本机保存的凭证。服务端是否仍然承认它，取决于你所连接的服务。'),
     ),
     makeNode('div', { class: 'status', text: state.status }),
   )
@@ -2445,18 +4021,8 @@ function renderSettingsAppearance() {
     ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, 'agent 资料'),
-      makeNode('div', { class: 'hint' }, `${activeContact()?.name || 'agent'}（仅本机显示；每个联系人各自一份）`),
-      makeNode('div', { class: 'actions' },
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
-            state.profileWho = 'agent'
-            navPush()
-            state.view = 'profile'
-            render()
-          },
-        }, '编辑昵称与头像'),
-      ),
+      makeNode('div', { class: 'hint' },
+        `每个联系人各自一份（当前：${activeContact()?.name || 'agent'}）。要改就去联系人列表点他，在那边改。`),
     ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '聊天背景'),
@@ -2575,6 +4141,7 @@ function renderSettingsStorage() {
       makeNode('div', { class: 'hint' }, '你发出的文件：从任意位置选取，客户端复制一份上传上去。'),
       makeNode('div', { class: 'hint' }, 'agent 发出的文件：服务端存好，再由客户端取回自己的文件夹。'),
       makeNode('div', { class: 'hint' }, '具体目录由服务端决定，本客户端不假设其路径。'),
+      makeNode('div', { class: 'hint' }, '注意：中继模式下的文件收发还没接通（目前只有文字消息）。'),
     ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '客户端文件目录（本机持久）'),
@@ -2686,6 +4253,28 @@ function renderSettingsStorage() {
         makeNode('button', {
           class: 'btn',
           onclick: () => {
+            const groups = state.contacts.filter((item) => item.kind === 'group')
+            if (groups.length === 0) {
+              setStatus('还没有群聊')
+              return
+            }
+            const count = groups.reduce((total, group) => total + (group.messages?.length ?? 0), 0)
+            const ok = confirm(
+              `清空群聊消息缓存？\n\n将删除本机保存的 ${groups.length} 个群、共 ${count} 条消息。\n` +
+              '不会删除：群成员、文件库、服务端漫游。',
+            )
+            if (!ok) return
+            void Promise.all(groups.map((group) => clearChatMessages(group)))
+              .then(() => {
+                setStatus('群聊消息缓存已清空')
+                render()
+              })
+              .catch((error) => setStatus(`清空失败：${error.message}`))
+          },
+        }, '清空群聊消息'),
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
             const count = state.notes.length
             const ok = confirm(
               `清空动态缓存？\n\n将删除本机保存的 ${count} 条动态。\n` +
@@ -2755,7 +4344,7 @@ function renderSettingsAbout() {
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '关于'),
       makeNode('div', { class: 'hint' }, 'Pod App · 网页版/桌面版'),
-      makeNode('div', { class: 'hint' }, '协议版本：v1（含文件扩展）'),
+      makeNode('div', { class: 'hint' }, '协议版本：v2（中继 + 账号体系）'),
       makeNode('div', { class: 'hint' }, '一个人类与一个 agent 的聊天软件'),
     ),
     makeNode('div', { class: 'section' },
@@ -2765,192 +4354,12 @@ function renderSettingsAbout() {
       makeNode('div', { class: 'hint' }, '· 文件库：本机存储目录 —— 收到的文件和你发出的副本都存这里'),
       makeNode('div', { class: 'hint' }, '  网页版是浏览器 IndexedDB；桌面壳是应用数据目录下的 files 文件夹'),
       makeNode('div', { class: 'hint' }, ''),
-      makeNode('div', { class: 'hint' }, '另有一处不属于本机：服务端交换区（由服务端决定，agent 从那里读文件）'),
+      makeNode('div', { class: 'hint' }, '另有一处不属于本机：服务端交换区（由服务端决定，agent 从那里读文件；中继模式暂未接通）'),
     ),
   )
 }
 
-function renderSettings() {
-  const serverInput = makeNode('input', { type: 'text', value: state.server })
-  const codeInput = makeNode('input', { type: 'text', placeholder: '6 位配对码' })
 
-  el.view.append(
-    // 独立状态区：放在最上面，任何操作的结果都在这里，不会被下方内容挤走
-    makeNode(
-      'div',
-      { class: 'section' },
-      makeNode('div', { class: 'label' }, '当前状态'),
-      makeNode('div', { class: 'hint' }, `连接：${state.conn === 'online' ? '已连接' : state.conn === 'connecting' ? '连接中…' : '未连接'}`),
-      makeNode('div', { class: 'hint' }, state.token ? '凭证：已配对' : '凭证：尚未配对'),
-      makeNode('div', { class: 'status', text: state.status || '—' }),
-    ),
-    makeNode(
-      'div',
-      { class: 'section' },
-      makeNode('div', { class: 'label' }, '服务器'),
-      serverInput,
-      makeNode('div', { class: 'hint' }, '服务端地址，默认 http://127.0.0.1:8787'),
-      makeNode(
-        'div',
-        { class: 'actions' },
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
-            state.server = serverInput.value.trim().replace(/\/+$/, '')
-            write(LS.server, state.server)
-            setStatus('服务器已保存')
-          },
-        }, '保存地址'),
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
-            void connect()
-            setStatus('正在重新连接…')
-          },
-        }, '重新连接'),
-      ),
-    ),
-    makeNode(
-      'div',
-      { class: 'section' },
-      makeNode('div', { class: 'label' }, '配对'),
-      makeNode('div', { class: 'hint' }, state.token ? '已配对（凭证保存在本机）' : '尚未配对'),
-      codeInput,
-      makeNode(
-        'div',
-        { class: 'actions' },
-        makeNode('button', {
-          class: 'btn primary',
-          onclick: async () => {
-            try {
-              await pair(codeInput.value)
-              setStatus('配对成功')
-              await connect()
-            } catch (error) {
-              setStatus(`配对失败：${error.message}`)
-            }
-          },
-        }, '配对'),
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
-            state.token = ''
-            write(LS.token, '')
-            setStatus('已清除本机凭证')
-            setConn('offline')
-          },
-        }, '忘记凭证'),
-      ),
-      makeNode('div', { class: 'hint' },
-        '「忘记凭证」只删除本机保存的凭证。服务端是否仍然承认它，取决于你所连接的服务——',
-        '要真正作废，请在该服务端处理。'),
-    ),
-    makeNode(
-      'div',
-      { class: 'section' },
-      makeNode('div', { class: 'label' }, '消息推送'),
-      makeNode('div', { class: 'hint' }, `当前：${state.pushEnabled ? '已开启' : '已关闭'}`),
-      makeNode('div', { class: 'hint' },
-        typeof Notification === 'undefined'
-          ? '当前环境不支持系统通知。'
-          : `通知权限：${Notification.permission === 'granted' ? '已授权' : Notification.permission === 'denied' ? '已拒绝（需在浏览器/系统设置里改）' : '未授权（点开启后浏览器会问你）'}`),
-      makeNode('div', { class: 'hint' },
-        '网页版只是"页面内提醒"：页面开着且切到后台才有；页面关掉完全收不到。',
-        '真正的后台推送留到壳层（托盘常驻 / 前台服务）再做。'),
-      makeNode(
-        'div',
-        { class: 'actions' },
-        makeNode('button', {
-          class: `btn ${state.pushEnabled ? 'danger' : 'primary'}`,
-          onclick: async () => {
-            if (state.pushEnabled) {
-              state.pushEnabled = false
-              write(LS.push, '0')
-              flash('已关闭推送')
-              return
-            }
-            if (typeof Notification === 'undefined') {
-              flash('当前环境不支持系统通知')
-              return
-            }
-            try {
-              const permission =
-                Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission()
-              if (permission !== 'granted') {
-                flash(`未获得通知权限（${permission}）`)
-                return
-              }
-              state.pushEnabled = true
-              write(LS.push, '1')
-              flash('已开启推送')
-            } catch (error) {
-              flash(`开启失败：${error.message}`)
-            }
-          },
-        }, state.pushEnabled ? '关闭推送' : '开启推送'),
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
-            try {
-              new Notification('Pod', { body: '这是一条测试通知' })
-              flash('已发送测试通知；没看到就检查系统通知设置')
-            } catch (error) {
-              flash(`测试通知失败：${error.message}`)
-            }
-          },
-        }, '测试通知'),
-      ),
-      state.pushMsg ? makeNode('div', { class: 'hint' }, state.pushMsg) : null,
-    ),
-    makeNode(
-      'div',
-      { class: 'section' },
-      makeNode('div', { class: 'label' }, '本地存储'),
-      makeNode('div', { class: 'hint' }, '分三个区，互不影响：'),
-
-      makeNode('div', { class: 'hint' }, `· 资料：我的昵称头像 + ${state.contacts.length} 个联系人各自的昵称头像`),
-      makeNode('div', { class: 'hint' }, '· 文件库：收发过的文件原件（清缓存不会删）'),
-      makeNode('div', { class: 'hint' }, `· 缓存：消息 ${allMessagesCount()} 条、动态 ${state.notes.length} 条`),
-
-      makeNode('div', { class: 'hint', id: 'file-usage' }, '文件库占用：统计中…'),
-
-      makeNode(
-        'div',
-        { class: 'actions' },
-        makeNode('button', {
-          class: 'btn',
-          onclick: () => {
-            if (!confirm('清空本地文件库？之后需要的文件需要重新从服务端下载。')) return
-            void clearClientFiles()
-              .then(() => {
-                setStatus('文件库已清空')
-              })
-              .catch((error) => setStatus(`清空失败：${error.message}`))
-          },
-        }, '清空文件库'),
-        makeNode('button', {
-          class: 'btn danger',
-          onclick: () => {
-            if (!confirm('清空消息与动态缓存？不会影响资料和文件库。')) return
-            clearAllMessages()
-            state.notes = []
-            persistNotes()
-            setStatus('缓存已清空')
-          },
-        }, '清空缓存'),
-      ),
-      makeNode('div', { class: 'status', text: state.status }),
-    ),
-  )
-}
-
-// 设置页渲染完成后统计文件库
-const originalRenderSettings = renderSettings
-renderSettings = function renderSettingsWithUsage() {
-  const result = originalRenderSettings()
-  refreshFileUsage()
-  return result
-}
 
 // 供原生壳调用：点通知后直接进入对话页
 // （全局钩子，因为 app.js 是 ES 模块，模块内函数不自动挂到 window）
@@ -2983,6 +4392,14 @@ el.tabs.addEventListener('click', (event) => {
 el.back?.addEventListener('click', () => {
   if (navBack()) return
   state.view = 'list'
+  render()
+})
+
+// 会话设置：聊天页右上角 ☰
+el.menu?.addEventListener('click', () => {
+  if (state.view !== 'chat') return
+  navPush()
+  state.view = 'chat-settings'
   render()
 })
 /** 设置页「文件库占用」：异步统计，避免阻塞渲染。 */

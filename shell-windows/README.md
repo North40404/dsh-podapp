@@ -26,7 +26,7 @@
 ## 开发运行
 
 ```powershell
-cd <工作区>
+cd <仓库>\shell-windows
 .\node_modules\electron\dist\electron.exe .
 ```
 
@@ -47,8 +47,8 @@ node build-portable.mjs
 
 ## 重要：成品不要放在工作区里
 
-实测结论：把构建产物放在受沙箱约束的工作区（如 `<工作区>`）下，
-**双击无法启动**；移到 `<目录>` 后一切正常。
+实测结论：把构建产物放在受沙箱约束的工作区（如本仓库所在目录）下，
+**双击无法启动**；移出工作区后一切正常。
 
 原因：工作区目录被加过 ACL——
 
@@ -60,16 +60,16 @@ S-1-4-xxxx（沙箱自己的 SID） DeleteSubdirectoriesAndFiles, Write, Delete 
 Explorer 双击用的是另一个令牌，与这些规则不匹配；而 PowerShell 启动（当前用户令牌）反而能跑，
 所以之前出现"命令行能开、双击开不了"。
 
-**因此：开发在工作区，构建产物放 `<目录>\pod-app\`。**
+**因此：开发在工作区，构建产物放工作区外的普通目录（下文用 `D:\PodApp` 举例）。**
 
 覆盖命令（先退出 Pod）：
 
 ```powershell
-robocopy "<工作区>" `
-         "<目录>\pod-app" /E /NFL /NDL /NJH /NJS
+robocopy "<仓库>\shell-windows\dist\Pod-win32-x64" `
+         "D:\PodApp" /E /NFL /NDL /NJH /NJS
 ```
 
-桌面快捷方式 `Pod.lnk` 指向 `<目录>\pod-app\Pod.exe`。
+桌面快捷方式 `Pod.lnk` 指向 `D:\PodApp\Pod.exe`。
 
 ## 本机文件目录
 

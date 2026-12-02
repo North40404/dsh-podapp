@@ -12,10 +12,14 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'web')
 const PORT = Number(process.argv[2] || 8899)
+/** 监听地址：默认对外（手机同 WiFi 也能开），第二个参数传 127.0.0.1 可收回来只给本机 */
+const HOST = process.argv[3] || '0.0.0.0'
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  // app.js 会 import './archive.mjs'；.mjs 不声明成 JS，浏览器会拒收整个模块
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
@@ -43,6 +47,7 @@ const server = http.createServer((req, res) => {
   })
 })
 
-server.listen(PORT, '127.0.0.1', () => {
+server.listen(PORT, HOST, () => {
   console.log(`Pod App 预览：http://127.0.0.1:${PORT}`)
+  if (HOST === '0.0.0.0') console.log(`           局域网：http://<本机 IP>:${PORT}`)
 })

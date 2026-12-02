@@ -16,12 +16,15 @@ shell-android/local.properties
 shell-android/build.log
 shell-android/keystore.properties
 
-# 安卓：构建时由 ../web 生成的副本（不提交）
+# 安卓：构建时用 ../web 生成的副本（不提交）
 shell-android/app/src/main/assets/web/
 
-# 签名文件（绝不提交）
+# 签名材料（绝不提交）
 *.jks
 *.keystore
+
+# 安装包：发布走 GitHub Releases，不进源码仓库
+*.apk
 
 # 运行期产物
 *.log

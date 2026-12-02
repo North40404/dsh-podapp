@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const WEB_SRC = path.join(HERE, '..', 'web')
 const WEB_DEST = path.join(HERE, 'app', 'src', 'main', 'assets', 'web')
-const GRADLE = 'D:\\Tool\\gradle\\gradle-8.7\\bin\\gradle.bat'
-const ANDROID_HOME = 'D:\\Tool\\android-sdk'
-const JAVA_HOME = 'C:\\Program Files\\Microsoft\\jdk-21.0.10.7-hotspot'
+const GRADLE = process.env.GRADLE_BIN ?? 'gradle'
+const ANDROID_HOME = process.env.ANDROID_HOME ?? process.env.ANDROID_SDK_ROOT ?? ''
+const JAVA_HOME = process.env.JAVA_HOME ?? ''
 
 // 1. 同步界面（每次覆盖，避免打进旧副本——桌面壳踩过这个坑）
 if (!fs.existsSync(path.join(WEB_SRC, 'index.html'))) {
@@ -22,8 +22,9 @@ fs.cpSync(WEB_SRC, WEB_DEST, { recursive: true })
 console.log(`界面已同步 → ${WEB_DEST}`)
 
 // 2. 环境检查
-for (const [name, value] of [['Gradle', GRADLE], ['Android SDK', ANDROID_HOME], ['JDK', JAVA_HOME]]) {
-  if (!fs.existsSync(value)) {
+// 只检查确实给了路径的项；GRADLE 是命令名时交给 PATH，找不到会在下面 execFileSync 报错
+for (const [name, value] of [['Android SDK', ANDROID_HOME], ['JDK', JAVA_HOME]]) {
+  if (value !== '' && !fs.existsSync(value)) {
     console.error(`缺少 ${name}：${value}`)
     process.exit(1)
   }

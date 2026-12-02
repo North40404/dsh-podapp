@@ -66,7 +66,7 @@ shell-android/
 ├── settings.gradle.kts      仓库镜像（阿里云优先）
 ├── build.gradle.kts         AGP 8.5.2 + Kotlin 1.9.24
 ├── gradle.properties        android.useAndroidX=true（缺了会直接构建失败）
-├── local.properties         sdk.dir=<目录>\android-sdk
+├── local.properties         sdk.dir=<Android SDK 目录>（自备，不提交）
 ├── build-apk.mjs            同步 web/ 并调用 Gradle
 └── app/src/main/
     ├── AndroidManifest.xml
@@ -81,28 +81,20 @@ shell-android/
 
 ```powershell
 cd shell-android
-
-# 准备三样环境（路径换成你自己的）
-$env:JAVA_HOME   = "C:\Java\jdk-21"            # JDK 17+
-$env:ANDROID_HOME = "C:\Android\sdk"           # SDK：platform-tools / platforms;android-34 / build-tools;34.0.0
-$env:GRADLE_BIN  = "C:\Gradle\gradle-8.7\bin\gradle.bat"   # 可选，缺省从 PATH 找 gradle
-
-# 构建（脚本会先把 ../web 同步进 assets/web）
+# 1. 同步界面（build-apk.mjs 会自动做，也可手动复制 ../web 到 assets/web）
+# 2. 构建
 node build-apk.mjs
-
-# 安装
+# 3. 安装
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-**脚本不写死任何本机路径**：它读 `JAVA_HOME` / `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）/ `GRADLE_BIN`，
-缺哪个会直接告诉你缺什么、怎么设。
+环境要求：
 
-| 项 | 要求 |
+| 项 | 位置 |
 |---|---|
-| JDK | 17 或更高（本项目用 21 验证） |
-| Android SDK | platform-tools、platforms;android-34、build-tools;34.0.0 |
-| Gradle | 8.x（本项目用 8.7） |
-| 发布签名 | 可选；配置 `keystore.properties` 后 `gradle assembleRelease` 出签名包，没配置也能构建未签名包 |
+| JDK | 21（`JAVA_HOME` 指向它） |
+| Android SDK | `ANDROID_HOME`（含 platform-tools / platforms;android-34 / build-tools;34.0.0） |
+| Gradle | `GRADLE_BIN` 指向 `gradle.bat`；不设则用 PATH 里的 `gradle` |
 
 ## 测试连接（重要）
 

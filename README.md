@@ -2,6 +2,14 @@
 
 一个人和几个 agent 的聊天客户端。界面只有一套（纯 HTML/JS），外面套了三个壳：
 
+## 三个仓库的关系
+
+| 仓库 | 角色 | 地址 |
+|---|---|---|
+| **dsh-podapp**（本仓库） | 客户端：手机 / 网页 / Windows | <https://github.com/North40404/dsh-podapp> |
+| **dsh-podchat-server** | 中继：账号、联系人、群、漫游、文件（唯一权威） | <https://github.com/North40404/dsh-podchat-server> |
+| **dsh-podbridge** | 桥接：把 Pod 消息接进 DSH 会话 | <https://github.com/North40404/dsh-podbridge> |
+
 ```
 Pod App（网页 / Windows / 安卓）
       │  HTTP + SSE

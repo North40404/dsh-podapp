@@ -102,6 +102,16 @@ App 连过去只会拿到 404 `直连接口已移除，客户端请连中继`。
 **构建产物不要放在工作区里**（ACL 会让双击失效），放到任意普通目录。
 仓库里没有 APK、没有 keystore——安装包走 GitHub Releases，签名密钥自己保管（见 `.gitignore`）。
 
+### 直接下载
+
+**最新版：[Releases · dsh-podapp](https://github.com/North40404/dsh-podapp/releases/latest)**
+
+当前最新是 [`v0.5.5`](https://github.com/North40404/dsh-podapp/releases/tag/v0.5.5)，资产名 `pod-app-0.5.5.apk`
+（Android，versionCode 12，release 签名，可直接覆盖旧版）。
+
+- 历史版本都在 [Releases 页](https://github.com/North40404/dsh-podapp/releases)，旧版 debug 包不建议再装
+- 装之前先在手机里把中继地址填好：`http://<中继地址>:8800` + 服务器密码，再注册/登录
+
 ---
 
 ## 目录

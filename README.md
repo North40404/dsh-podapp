@@ -111,8 +111,7 @@ DSH 设置 →「Pod 桥接」→ 填**同一个中继地址** + 刚注册的账
 
 **最新版：[Releases · dsh-podapp](https://github.com/North40404/dsh-podapp/releases/latest)**
 
-当前最新是 [`v0.5.5`](https://github.com/North40404/dsh-podapp/releases/tag/v0.5.5)，资产名 `pod-app-0.5.5.apk`
-（Android，versionCode 12，release 签名，可直接覆盖旧版）。
+点进最新 Release，下载 assets 里的 `pod-app-*.apk` 即可（Android，release 签名，可直接覆盖旧版）。
 
 - 历史版本都在 [Releases 页](https://github.com/North40404/dsh-podapp/releases)，旧版 debug 包不建议再装
 - 装之前先在手机里把中继地址填好：`http://<中继地址>:8800` + 服务器密码，再注册/登录

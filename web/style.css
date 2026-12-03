@@ -274,12 +274,15 @@ body {
 /* 拖动排序手柄：只在按手柄时进入拖动，避免和点开对话冲突 */
 .row-drag {
   flex: 0 0 auto;
-  color: #b6bcc6;
-  font-size: 14px;
-  letter-spacing: -2px;
+  color: #8a93a2;
+  font-size: 20px;
+  line-height: 1;
+  letter-spacing: -3px;
   cursor: grab;
-  padding: 4px 2px;
+  padding: 12px 8px;
+  margin-left: -6px;
   user-select: none;
+  touch-action: none;
 }
 
 .row.dragging {

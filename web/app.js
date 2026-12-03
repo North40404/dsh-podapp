@@ -217,6 +217,7 @@ function makeNode(tag, props = {}, ...children) {
     if (value === undefined || value === null) continue
     if (key === 'class') node.className = value
     else if (key === 'onclick') node.addEventListener('click', value)
+    else if (key.startsWith('on') && typeof value === 'function') node.addEventListener(key.slice(2), value)
     else if (key === 'text') node.textContent = value
     else node.setAttribute(key, value)
   }
@@ -1862,8 +1863,8 @@ function renderMessages() {
       {
         class: 'row',
         'data-chatid': contact.chatId,
-        onclick: () => {
-          if (moved) return
+        onclick: (event) => {
+          if (moved || event.target?.closest?.('.row-drag')) return
           openContact(contact.chatId)
         },
       },
@@ -1873,6 +1874,7 @@ function renderMessages() {
         onpointerdown: (event) => {
           event.preventDefault()
           event.stopPropagation()
+          event.currentTarget?.setPointerCapture?.(event.pointerId)
           dragging = row
           moved = false
           row.classList.add('dragging')

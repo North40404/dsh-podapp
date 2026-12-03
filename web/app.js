@@ -1122,6 +1122,14 @@ async function refreshRelayContacts() {
       })
     }
 
+    // 保持用户拖动过的顺序：已有联系人按旧顺序排，新号追加到末尾
+    const previousOrder = new Map(state.contacts.map((item, index) => [item.chatId, index]))
+    next.sort(
+      (a, b) =>
+        (previousOrder.get(a.chatId) ?? Number.MAX_SAFE_INTEGER) -
+        (previousOrder.get(b.chatId) ?? Number.MAX_SAFE_INTEGER),
+    )
+
     const sameIds = next.length === state.contacts.length &&
       next.every((item, index) => state.contacts[index]?.chatId === item.chatId)
     state.contacts = next
@@ -1809,33 +1817,88 @@ function renderMessages() {
     el.view.append(makeNode('div', { class: 'empty', text: '还没有联系人' }))
     return
   }
+  const container = makeNode('div', { class: 'chat-list' })
+  let dragging = null
+  let moved = false
+
+  const onMove = (event) => {
+    if (!dragging) return
+    const y = event.clientY
+    for (const child of container.children) {
+      if (child === dragging) continue
+      const rect = child.getBoundingClientRect()
+      if (y < rect.top || y > rect.bottom) continue
+      const before = y < rect.top + rect.height / 2
+      container.insertBefore(dragging, before ? child : child.nextSibling)
+      moved = true
+      return
+    }
+  }
+
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+    if (!dragging) return
+    dragging.classList.remove('dragging')
+    dragging = null
+    if (moved) {
+      const byId = new Map(state.contacts.map((item) => [item.chatId, item]))
+      const order = [...container.children].map((node) => node.dataset.chatid).filter(Boolean)
+      const next = order.map((id) => byId.get(id)).filter(Boolean)
+      if (next.length === state.contacts.length) {
+        state.contacts = next
+        persistContacts()
+      }
+    }
+    render()
+  }
+
   for (const contact of state.contacts) {
     const last = contact.messages[contact.messages.length - 1]
     const unread = Number(contact.unread) || 0
-    el.view.append(
+    const row = makeNode(
+      'div',
+      {
+        class: 'row',
+        'data-chatid': contact.chatId,
+        onclick: () => {
+          if (moved) return
+          openContact(contact.chatId)
+        },
+      },
+      makeNode('span', {
+        class: 'row-drag',
+        text: '⋮⋮',
+        onpointerdown: (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          dragging = row
+          moved = false
+          row.classList.add('dragging')
+          window.addEventListener('pointermove', onMove)
+          window.addEventListener('pointerup', onUp)
+          window.addEventListener('pointercancel', onUp)
+        },
+      }),
+      avatarNode(contact.avatar, contact.name || 'agent', 'row'),
       makeNode(
         'div',
-        {
-          class: 'row',
-          onclick: () => openContact(contact.chatId),
-        },
-        avatarNode(contact.avatar, contact.name || 'agent', 'row'),
-        makeNode(
-          'div',
-          { class: 'row-main' },
-          makeNode('div', { class: 'row-title', text: contact.name || 'agent' }),
-          makeNode('div', {
-            class: 'row-sub',
-            text: last ? `${last.role === 'agent' ? '' : '我：'}${previewText(last)}` : '还没有消息',
-          }),
-        ),
-        unread > 0
-          ? makeNode('div', { class: 'badge', text: unread > 99 ? '99+' : String(unread) })
-          : null,
-        makeNode('div', { class: 'row-sub', text: last ? fmtTime(last.at) : '' }),
+        { class: 'row-main' },
+        makeNode('div', { class: 'row-title', text: contact.name || 'agent' }),
+        makeNode('div', {
+          class: 'row-sub',
+          text: last ? `${last.role === 'agent' ? '' : '我：'}${previewText(last)}` : '还没有消息',
+        }),
       ),
+      unread > 0
+        ? makeNode('div', { class: 'badge', text: unread > 99 ? '99+' : String(unread) })
+        : null,
+      makeNode('div', { class: 'row-sub', text: last ? fmtTime(last.at) : '' }),
     )
+    container.append(row)
   }
+  el.view.append(container)
 }
 
 function fileUrl(attachment) {
@@ -3944,10 +4007,35 @@ function relaySection() {
   )
 }
 
+let serverNameProbe = ''
+/** 探测中继名称（公开 /info）；设置页用来显示，失败静默。 */
+function ensureServerName() {
+  const base = String(state.server || '').trim().replace(/\/+$/, '')
+  if (!base) return
+  if (state.serverName && state.serverNameFor === base) return
+  if (serverNameProbe === base) return
+  serverNameProbe = base
+  fetch(`${base}/info`)
+    .then((res) => res.json())
+    .then((body) => {
+      if (body?.name) {
+        state.serverName = String(body.name)
+        state.serverNameFor = base
+        render()
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (serverNameProbe === base) serverNameProbe = ''
+    })
+}
+
 function renderSettingsAccount() {
+  ensureServerName()
   el.view.append(
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '连接状态'),
+      makeNode('div', { class: 'hint' }, `中继名称：${state.serverName || '探测中…'}`),
       makeNode('div', { class: 'hint' }, `中继连接：${state.conn === 'online' ? '已连接' : state.conn === 'connecting' ? '连接中…' : '未连接'}`),
       makeNode('div', { class: 'hint' }, state.token ? '凭证：已登录' : '凭证：尚未登录'),
       makeNode('div', { class: 'actions' },
@@ -4428,6 +4516,8 @@ function refreshFileUsage() {
 }
 
 el.avatar.addEventListener('click', () => {
+  // 群头像入口关闭：群资料在「会话设置 → 群资料」里改，点顶栏头像不再跳资料页
+  if (state.view === 'chat' && activeContact()?.kind === 'group') return
   state.profileWho = state.view === 'chat' ? 'agent' : 'me'
   state.view = 'profile'
   render()

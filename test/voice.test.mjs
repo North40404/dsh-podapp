@@ -260,6 +260,61 @@ test('到 maxMs 自动停：50ms 后自己收尾、释放麦克风，结果仍�
   assert.ok(result.durationMs < 2000)
 })
 
+test('自动停前调用 onAutoStop：只一次，且发生在 stop() 之前', async (t) => {
+  t.after(restoreGlobals)
+  const env = installEnv()
+
+  let calls = 0
+  let stateAtCall = ''
+  let handle = null
+  handle = await startRecording({
+    maxMs: 50,
+    onAutoStop: () => {
+      calls += 1
+      stateAtCall = handle.state
+    },
+  })
+  await sleep(180)
+
+  assert.equal(calls, 1, 'onAutoStop 只该调一次')
+  assert.equal(stateAtCall, 'recording', '回调发生在 stop() 之前，句柄还是 recording')
+  assert.equal(handle.state, 'stopped')
+  const result = await handle.stop()
+  assert.ok(result.blob.size > 0)
+  assert.equal(env.stream.track.stopped, true)
+})
+
+test('手动 stop 早于上限：不调用 onAutoStop', async (t) => {
+  t.after(restoreGlobals)
+  installEnv()
+
+  let calls = 0
+  const handle = await startRecording({ maxMs: 5000, onAutoStop: () => { calls += 1 } })
+  await sleep(20)
+  await handle.stop()
+  await sleep(150)
+
+  assert.equal(calls, 0, '手动结束后不该再报自动停')
+})
+
+test('onAutoStop 抛错不影响自动收尾', async (t) => {
+  t.after(restoreGlobals)
+  const env = installEnv()
+
+  const handle = await startRecording({
+    maxMs: 50,
+    onAutoStop: () => {
+      throw new Error('boom')
+    },
+  })
+  await sleep(180)
+
+  assert.equal(handle.state, 'stopped')
+  const result = await handle.stop()
+  assert.ok(result && result.blob.size > 0)
+  assert.equal(env.stream.track.stopped, true)
+})
+
 test('cancel：丢弃数据、释放麦克风、之后不再 onTick', async (t) => {
   t.after(restoreGlobals)
   const env = installEnv()

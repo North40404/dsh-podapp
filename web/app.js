@@ -29,17 +29,36 @@ const LS = {
 }
 
 const TYPING_TIMEOUT_MS = 15_000
-import { archiveKey, pickOlder, splitOverflow } from './archive.mjs'
-import { MAX_DURATION_MS, isVoiceSupported, startRecording } from './voice.mjs'
+import { archiveKey, pickOlder } from './archive.mjs'
+import { createChatView } from './chat-view.mjs'
+import { olderFromMemory, pageExhausted, trimProtected } from './chat-window.mjs'
+import { createRowBuilders } from './message-rows.mjs'
+import {
+  compareMessages,
+  dedupeKey,
+  failOptimistic,
+  findReplayTarget,
+  insertSorted,
+  isMine,
+  nodeKey,
+  normalizeLoaded,
+  settleOptimistic,
+  shouldCountUnread,
+  stripDuplicateMessages,
+  stripTransient,
+} from './messages.mjs'
+import { createVoiceSession } from './voice-session.mjs'
 
 // 内存里最多保留多少条（超过就归档到 IndexedDB）
 // 调试旋钮：localStorage['pod.debug.maxMessages'] 改成小值就能在几十条时验证归档
 const MAX_LOCAL_MESSAGES = Number(
   (typeof localStorage !== 'undefined' && localStorage.getItem('pod.debug.maxMessages')) || 0,
-) || 800
-// 写入 localStorage 的上限（比内存小：localStorage 只有几 MB）。
-// 与内存上限联动：调试旋钮设成 20 时，落盘也只存 20，这样才测得到归档。
-const PERSIST_MESSAGES = Math.min(500, MAX_LOCAL_MESSAGES)
+) || 500
+// 写入 localStorage 的上限：**必须与内存上限同口径**（P0-1）。
+// 旧版是内存 800 / 落盘 500：超过 500 条后，501~800 这段在 reload 时既不在内存
+// （落盘只存最近 500）也不在归档（归档只切 800 以上的），表现为聊天记录中间缺一截、
+// 往上翻也翻不到。现在两边都是 500，裁剪时先把溢出归档，再落盘同一批。
+const PERSIST_MESSAGES = MAX_LOCAL_MESSAGES
 
 migrateLegacyCache()
 
@@ -58,6 +77,14 @@ function defaultRelayUrl() {
   return 'http://127.0.0.1:8800'
 }
 
+/**
+ * 旧版单对话缓存（`pod.chat.private.messages`）里的消息。
+ *
+ * 现在只在"还没有联系人"时作为兜底读一次（首次启动迁移），之后由
+ * `state.messages` 访问器指向 `activeContact().messages`，不再写回这个旧键（P0-1）。
+ */
+let legacyMessages = parse(read(LS.messages), [])
+
 const state = {
   tab: 'messages',
   /** 'list' | 'chat' | 'profile' | 'moment-edit' */
@@ -75,7 +102,17 @@ const state = {
   serverName: '',
   /** 已经查询过服务器名的地址，避免每次 render 都请求 */
   serverNameFor: '',
-  messages: parse(read(LS.messages), []),
+  /**
+   * 当前会话的消息（只读访问器，P1-6）。
+   *
+   * 旧写法是 `state.messages` 与 `contact.messages` 手工别名：任何一处换了数组引用
+   * （例如非当前会话裁剪用 `slice` 重建）别名就断了，列表页收消息后进会话会丢最新几条。
+   * 现在只留 `activeContact().messages` 一个来源；所有裁剪/排序一律原地 splice/sort。
+   * 还没有联系人时（首次启动迁移前）退回旧版单对话缓存。
+   */
+  get messages() {
+    return activeContact()?.messages ?? legacyMessages
+  },
   seq: Number(read(LS.seq) || 0) || 0,
   notes: parse(read(LS.notes), []),
   conn: 'offline',
@@ -121,10 +158,17 @@ const state = {
   activeChatId: '',
   /** 已上传、等待随下一条消息发出的附件 */
   pending: [],
-  /** 录好但还没发的语音：{ blob, mime, durationMs, url }，发出去或删掉后清空 */
-  pendingVoice: null,
+  /**
+   * 录好但还没发的语音，按 chatId 存：{ [chatId]: { blob, mime, durationMs, url } }（实现要点 8.5）。
+   * 旧版是全局单例，A 会话录的语音可能出现在 B 会话并可发给 B。
+   */
+  pendingVoiceByChat: {},
+  /** 录音状态快照（voice-session 推送，UI 只读）：{ recording, busy, startedAt, chatId } */
+  voiceRecording: { recording: false, busy: false, startedAt: 0, chatId: '' },
   /** 群聊待发送的 @ 名单（成员 id 数组），发出去后清空 */
   pendingMentions: [],
+  /** 加载更早的请求是否在途；防止哨兵/滚动重复触发（实现要点 8.4） */
+  loadingOlder: false,
   /** 群设置里「邀请」面板展开的群号（'' = 收起）；以后要支持按 ID 邀请，先留这个入口 */
   inviteOpen: '',
   /** 上传中提示 */
@@ -144,7 +188,25 @@ const state = {
   stickerPanel: false,
   stream: null,
   /** 诊断计数：收到多少 SSE 帧、应用了多少条消息、最后一条帧的时间 */
-  debug: { frames: 0, msgs: 0, applied: 0, filtered: 0, lastFrameAt: 0, lastError: '' },
+  debug: {
+    frames: 0,
+    msgs: 0,
+    applied: 0,
+    filtered: 0,
+    lastFrameAt: 0,
+    lastError: '',
+    // P0 度量：render 次数 / 聊天页挂载次数 / 上次挂载耗时(ms) / 最近一次挂载的消息行数。
+    // 改造后用这几个数对比"开一次对话重建几次、挂多少行、快了多少"。
+    renders: 0,
+    chatMounts: 0,
+    lastMountMs: 0,
+    domRows: 0,
+    // 麦克风自检最近一次结果（纯文本，设置页重建后仍能显示）与完成时间
+    micTest: '',
+    micTestAt: 0,
+    // 加载缓存时一次性清理掉的重复消息条数（stripDuplicateMessages 接线）
+    dedupeRemoved: 0,
+  },
 }
 
 const el = {
@@ -228,8 +290,58 @@ function makeNode(tag, props = {}, ...children) {
   return node
 }
 
-let statusTimer = null
+// ── 线性图标 ─────────────────────────────────────────
+// 工具栏统一 24×24、2px 描边、圆角端点，与参考图标同一套线条风格。
+const SVG_NS = 'http://www.w3.org/2000/svg'
+const TOOL_ICONS = {
+  smile: [
+    ['circle', { cx: 12, cy: 12, r: 10 }],
+    ['path', { d: 'M8 14s1.5 2 4 2 4-2 4-2' }],
+    ['path', { d: 'M9 9h.01' }],
+    ['path', { d: 'M15 9h.01' }],
+  ],
+  plus: [
+    ['circle', { cx: 12, cy: 12, r: 10 }],
+    ['path', { d: 'M8 12h8' }],
+    ['path', { d: 'M12 8v8' }],
+  ],
+  image: [
+    ['rect', { x: 3, y: 3, width: 18, height: 18, rx: 2, ry: 2 }],
+    ['circle', { cx: 9, cy: 9, r: 2 }],
+    ['path', { d: 'm21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21' }],
+  ],
+  mic: [
+    ['path', { d: 'M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z' }],
+    ['path', { d: 'M19 10v2a7 7 0 0 1-14 0v-2' }],
+    ['path', { d: 'M12 19v3' }],
+  ],
+  // 录音中：实心方块，表示"再点一下结束"
+  stop: [
+    ['rect', { x: 7, y: 7, width: 10, height: 10, rx: 2, fill: 'currentColor', stroke: 'none' }],
+  ],
+}
+
+function iconNode(name, size = 22) {
+  const svg = document.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '2')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  for (const [tag, attrs] of TOOL_ICONS[name] || []) {
+    const el = document.createElementNS(SVG_NS, tag)
+    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, String(value))
+    svg.append(el)
+  }
+  return svg
+}
+
 /** 设置提示，并在若干秒后自动清掉，避免"上传失败"一直挂在那里。 */
+let statusTimer = null
 function setStatus(text, autoClearMs = 6000) {
   state.status = text
   if (statusTimer) clearTimeout(statusTimer)
@@ -237,10 +349,11 @@ function setStatus(text, autoClearMs = 6000) {
     statusTimer = setTimeout(() => {
       statusTimer = null
       state.status = ''
-      render()
+      // 聊天页只改状态栏节点，不再整页重建（实现要点 8.2）
+      applyStatusView()
     }, autoClearMs)
   }
-  render()
+  applyStatusView()
 }
 
 /** 推送区的局部提示：显示在按钮正下方，6 秒后消失。 */
@@ -254,6 +367,73 @@ function flash(text) {
     render()
   }, 6000)
   render()
+}
+
+/**
+ * 高危操作的二次确认：弹窗随机生成 6 位数字，输入一致才允许继续。
+ *
+ * 比 window.confirm 多一道「读取并输入」的动作，单手误触很难连点过去。
+ * 仅做客户端校验——这里防的是误触，不是恶意攻击。
+ */
+function confirmDanger({ title = '危险操作', message = '', confirmText = '确认执行' } = {}) {
+  return new Promise((resolve) => {
+    const code = String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')
+    const overlay = makeNode('div', { class: 'danger-overlay' })
+    const card = makeNode('div', { class: 'danger-card', role: 'dialog', 'aria-modal': 'true' })
+    const input = makeNode('input', {
+      class: 'danger-input',
+      type: 'text',
+      inputmode: 'numeric',
+      autocomplete: 'off',
+      maxlength: '6',
+      placeholder: '输入上方数字',
+      'aria-label': '输入 6 位确认数字',
+    })
+    const cancelBtn = makeNode('button', { class: 'btn', type: 'button' }, '取消')
+    const confirmBtn = makeNode(
+      'button',
+      { class: 'btn danger', type: 'button', disabled: 'disabled' },
+      confirmText,
+    )
+
+    const close = (ok) => {
+      overlay.remove()
+      resolve(ok)
+    }
+    const sync = () => {
+      confirmBtn.disabled = input.value !== code
+    }
+
+    input.addEventListener('input', () => {
+      input.value = input.value.replace(/\D/g, '').slice(0, 6)
+      sync()
+    })
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !confirmBtn.disabled) close(true)
+    })
+    cancelBtn.addEventListener('click', () => close(false))
+    confirmBtn.addEventListener('click', () => {
+      if (!confirmBtn.disabled) close(true)
+    })
+    overlay.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') close(false)
+    })
+
+    card.append(
+      ...[
+        makeNode('div', { class: 'danger-title', text: title }),
+        message ? makeNode('div', { class: 'danger-message', text: message }) : null,
+        makeNode('div', { class: 'danger-code', text: code }),
+        makeNode('div', { class: 'danger-hint', text: '为防止误触，请输入上面的 6 位数字：' }),
+        input,
+        makeNode('div', { class: 'danger-actions' }, cancelBtn, confirmBtn),
+      ].filter(Boolean),
+    )
+    overlay.append(card)
+    document.body.append(overlay)
+    sync()
+    requestAnimationFrame(() => input.focus())
+  })
 }
 
 // ── 客户端本地文件库（IndexedDB）──────────────────────
@@ -594,7 +774,8 @@ async function addSticker(blob, name) {
   })
   db.close()
   state.stickers = await listStickers()
-  render()
+  // 表情面板开着时只重建面板本身，不整页重建聊天页
+  refreshChatSticker()
 }
 
 async function removeSticker(id) {
@@ -607,7 +788,8 @@ async function removeSticker(id) {
   })
   db.close()
   state.stickers = await listStickers()
-  render()
+  // 表情面板开着时只重建面板本身，不整页重建聊天页
+  refreshChatSticker()
 }
 
 /** 发一个表情：先上传成文件，再作为附件发出去（空文本）。 */
@@ -650,7 +832,9 @@ async function sendSticker(sticker) {
   } catch (error) {
     state.status = `表情发送失败：${error.message}`
   }
-  render()
+  // 聊天页只收表情面板 + 状态栏，不整页重建
+  refreshChatSticker()
+  applyStatusView()
 }
 
 // ── 持久化 ────────────────────────────────────────────
@@ -670,25 +854,15 @@ function ensureAgentChatId() {
 
   // 旧版升级：v0.1.0 的本地消息没有 chatId（协议 v1 固定 'private'）。
   // 不认领的话，新版按 chatId 过滤会把它们全部藏起来——用户看到的就是"聊天记录没了"。
-  let adopted = 0
-  state.messages = state.messages.map((item) => {
+  // 这里只改旧缓存（legacyMessages）；联系人建好之后初始化会把它交给第一个联系人并落盘。
+  legacyMessages = (legacyMessages ?? []).map((item) => {
     const tag = String(item?.chatId ?? '')
-    if (tag === '' || tag === 'private') {
-      adopted += 1
-      return { ...item, chatId: next }
-    }
+    if (tag === '' || tag === 'private') return { ...item, chatId: next }
     return item
   })
 
   state.profile = { ...state.profile, agentChatId: next }
   write('pod.profile', JSON.stringify(state.profile))
-  if (adopted > 0) {
-    try {
-      persistMessages()
-    } catch {
-      // 缓存写不进去也不影响本次运行
-    }
-  }
   return next
 }
 
@@ -706,20 +880,160 @@ function contactStorageKey(chatId) {
   return `pod.contact.${chatId}.messages`
 }
 
+/**
+ * 每个联系人的去重索引：Map<dedupeKey, message>（P0-2）。
+ *
+ * 旧版用 `contact.messages.some(...)` 全表扫，每收一条都是 O(n)；重连一次补投
+ * 几十条就是几十次全表扫。Map 是 O(1)，代价是**每次增删消息都要同步索引**，
+ * 所以所有改动消息数组的地方都必须走下面几个 helper，不能直接 push/splice。
+ *
+ * 用 WeakMap 按 contact 对象挂：联系人被删/被新对象替换时索引自动回收，
+ * 也不会被 persistContacts 的 JSON.stringify 带进 localStorage。
+ */
+const dedupeIndexes = new WeakMap()
+
+/** 取（或懒建）某个联系人的去重索引。 */
+function dedupeIndexFor(contact) {
+  let index = dedupeIndexes.get(contact)
+  if (!index) {
+    index = new Map()
+    for (const item of contact.messages ?? []) index.set(dedupeKey(item), item)
+    dedupeIndexes.set(contact, index)
+  }
+  return index
+}
+
+/** 消息进数组后同步索引（append / insertSorted / prepend 都要调）。 */
+function indexMessages(contact, list) {
+  if (!contact || !Array.isArray(list) || list.length === 0) return
+  const index = dedupeIndexFor(contact)
+  for (const item of list) index.set(dedupeKey(item), item)
+}
+
+/** 消息移出数组后同步索引（裁剪/清空时调）。 */
+function unindexMessages(contact, list) {
+  if (!contact || !Array.isArray(list) || list.length === 0) return
+  const index = dedupeIndexFor(contact)
+  for (const item of list) {
+    const key = dedupeKey(item)
+    // 只删"确实指向这条对象"的键：seq 回绕时同键可能已被新消息占用
+    if (index.get(key) === item) index.delete(key)
+  }
+}
+
+/** 清空索引（下一个用到时按当前数组重建）。 */
+function resetDedupeIndex(contact) {
+  if (contact) dedupeIndexes.delete(contact)
+}
+
 /** 当前打开的对话；没有 activeChatId 时退回第一个。 */
 function activeContact() {
   return state.contacts.find((item) => item.chatId === state.activeChatId) ?? state.contacts[0] ?? null
 }
 
-/** 把内存里的联系人写回 localStorage（消息按对话分键存）。 */
-function persistContacts() {
+// ── 持久化（P2：防抖 + 单会话写入）─────────────────────────
+//
+// 旧行为是每次状态变化同步写两份大 JSON：全部联系人元数据（含每个会话最近 500 条）
+// 再加一次当前会话消息。发一条消息要 stringify 2~3 遍，280 条的对话在手机上要 3~5ms，
+// SSE 连续补投时能明显感觉到卡。现在：
+//   · 内存状态先改，localStorage 写入合并到 400ms 后再做；
+//   · 元数据（未读/草稿/seq/昵称头像）单独写一份小 JSON；
+//   · 消息只写"变脏"的那个会话（单会话写入，不重复 stringify 其它会话）；
+//   · pagehide / 切后台（visibilitychange hidden）时立刻 flush，避免被系统杀掉丢数据。
+const PERSIST_DEBOUNCE_MS = 400
+let persistTimer = null
+let contactsDirty = false
+const dirtyChats = new Set()
+
+/** 标记某个会话的消息需要落盘（只写这一个会话）。 */
+function markMessagesDirty(chatId) {
+  const id = String(chatId ?? '')
+  if (!id) return
+  dirtyChats.add(id)
+  schedulePersist()
+}
+
+/** 标记联系人元数据需要落盘。 */
+function markContactsDirty() {
+  contactsDirty = true
+  schedulePersist()
+}
+
+/** 一个会话的消息 + 元数据都变了。 */
+function persistContact(contact) {
+  if (!contact) return
+  markMessagesDirty(contact.chatId)
+  markContactsDirty()
+}
+
+function schedulePersist() {
+  if (persistTimer) return
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    flushPersist()
+  }, PERSIST_DEBOUNCE_MS)
+}
+
+/** 联系人元数据（不含消息体，小 JSON）。消息按 chatId 单独存。 */
+function writeContactsMeta() {
   const meta = state.contacts.map(({ messages, ...rest }) => rest)
   write(CONTACTS_KEY, JSON.stringify(meta))
-  for (const contact of state.contacts) {
-    // 只落盘最近 PERSIST_MESSAGES 条：更早的在 IndexedDB 归档里，需要时再读回来
-    const recent = (contact.messages ?? []).slice(-PERSIST_MESSAGES)
-    write(contactStorageKey(contact.chatId), JSON.stringify(recent))
+}
+
+/**
+ * 立刻把待写数据落盘（防抖计时器还没到也写）。
+ *
+ * 先取快照再写：写的过程中状态又有变化会重新标脏，不会漏；
+ * 失败（配额/隐私模式）只记诊断，不连累调用方。
+ */
+function flushPersist() {
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
   }
+  if (!contactsDirty && dirtyChats.size === 0) return
+  const writeMeta = contactsDirty
+  const chatIds = [...dirtyChats]
+  contactsDirty = false
+  dirtyChats.clear()
+  try {
+    if (writeMeta) writeContactsMeta()
+    for (const chatId of chatIds) {
+      const contact = state.contacts.find((item) => item.chatId === chatId)
+      // 联系人已删：缓存由删除流程自己清，这里跳过
+      if (!contact) continue
+      // 只落盘最近 PERSIST_MESSAGES 条，与内存同口径（P0-1）；更早的在归档里。
+      // 落盘前剥掉 pending/failed/url/blob 这类瞬时字段（P1-4）：
+      // 否则 reload 后旧消息会永远显示"发送中…"，blob/objectURL 也写不回去。
+      const recent = (contact.messages ?? []).slice(-PERSIST_MESSAGES).map(stripTransient)
+      write(contactStorageKey(chatId), JSON.stringify(recent))
+    }
+  } catch (error) {
+    state.debug.lastError = `persist: ${error?.message ?? error}`
+  }
+}
+
+/** 把内存里的联系人写回 localStorage（防抖；消息按会话分键单独写）。 */
+function persistContacts() {
+  markContactsDirty()
+}
+
+/**
+ * 读回已落盘消息时的归一化（P1-4）。
+ *
+ * 1) `normalizeLoaded` 把 pending/failed 统一成 failed：旧版把 pending:true 写进了缓存，
+ *    不归一的话 reload 后这些消息永远显示"发送中…"。
+ * 2) 再兜一层：`seq<=0 && role==='user'` 一定是没拿到服务器编号的乐观消息。
+ *    发送中被杀时 pending 已经被 stripTransient 剥掉，光靠第 1 步会显示成"已发送成功"，
+ *    这里统一标成 failed，让用户知道这条没发出去。
+ */
+function normalizeLoadedMessage(message) {
+  const next = normalizeLoaded(message)
+  if (!next || typeof next !== 'object') return next
+  if (Number(next.seq) <= 0 && next.role === 'user') {
+    return { ...next, pending: false, failed: true }
+  }
+  return next
 }
 
 /**
@@ -729,25 +1043,52 @@ function persistContacts() {
 function initContacts() {
   const saved = parse(read(CONTACTS_KEY), null)
   if (Array.isArray(saved) && saved.length > 0) {
-    state.contacts = saved.map((item) => ({
-      ...item,
-      messages: parse(read(contactStorageKey(item.chatId)), []),
-    }))
+    // 读回每个联系人的缓存：先归一瞬时状态（P1-4），再清理历史重复消息。
+    // 0.6.x 的 messageKey 把 at 拼进去重键：中继给消息打服务器 at、本地乐观消息用设备 at，
+    // 断网重连回放同一条时两边 at 不同 → 缓存里残留两份（升级后一次性显示出来）。
+    // 新链路已改成 seq 优先的 dedupeKey，不会继续新增；这里只清一次历史残留。
+    let removedTotal = 0
+    const cleanedChatIds = []
+    state.contacts = saved.map((item) => {
+      const loaded = parse(read(contactStorageKey(item.chatId)), []).map(normalizeLoadedMessage)
+      const { kept, removed } = stripDuplicateMessages(loaded)
+      if (removed > 0) {
+        removedTotal += removed
+        cleanedChatIds.push(item.chatId)
+      }
+      return { ...item, messages: kept }
+    })
+    if (removedTotal > 0) {
+      state.debug.dedupeRemoved = (Number(state.debug.dedupeRemoved) || 0) + removedTotal
+      for (const chatId of cleanedChatIds) {
+        const contact = state.contacts.find((item) => item.chatId === chatId)
+        // 清理结果必须落盘（沿用现有防抖）：否则下次启动又读到旧缓存，重复会回来
+        markMessagesDirty(chatId)
+        // 去重索引还没为这些新 contact 对象建过，按实现要点重置，确保之后从 kept 重建
+        resetDedupeIndex(contact)
+      }
+    }
     const first = state.contacts[0]
     state.activeChatId = first.chatId
-    state.messages = first.messages
     state.seq = Number(first.seq) || 0
     state.draft = first.draft ?? ''
+    // 迁移完成：旧单对话缓存不再作为兜底来源（P1-6）
+    legacyMessages = []
     return
   }
-  // 迁移：旧版只有一个对话（消息在 state.messages 里）
+  // 迁移：旧版只有一个对话（消息在 legacyMessages 里）
   const chatId = ensureAgentChatId()
+  // 旧单对话缓存也可能残留重复（老版本按 at 去重），迁移时同样清一次
+  const migratedLegacy = stripDuplicateMessages(Array.isArray(legacyMessages) ? legacyMessages : [])
+  if (migratedLegacy.removed > 0) {
+    state.debug.dedupeRemoved = (Number(state.debug.dedupeRemoved) || 0) + migratedLegacy.removed
+  }
   state.contacts = [
     {
       chatId,
       name: state.profile.agentName || 'agent',
       avatar: state.profile.agentAvatar || '',
-      messages: state.messages,
+      messages: migratedLegacy.kept,
       seq: state.seq,
       draft: state.draft ?? '',
       unread: 0,
@@ -755,15 +1096,21 @@ function initContacts() {
     },
   ]
   state.activeChatId = chatId
-  persistContacts()
+  legacyMessages = []
+  // 首次迁移要把整批消息落盘（之后单个会话按需写）
+  persistContact(state.contacts[0])
+  // 清过重复才需要重置索引（新 contact 对象本来也没有索引，显式重置一次防以后复用对象）
+  if (migratedLegacy.removed > 0) resetDedupeIndex(state.contacts[0])
 }
 
 /** 打开会话页（联系人列表点群聊走这里；私聊行点进的是资料页）。 */
 function openChat(contact) {
+  // 切会话前取消录音（麦克风不能跨会话继续录，实现要点 8.5）
+  voiceSession.cancelAll()
   persistMessages()
   state.pendingMentions = []
   state.activeChatId = contact.chatId
-  state.messages = contact.messages
+  // state.messages 是只读访问器，跟着 activeChatId 走，不用再手工换别名（P1-6）
   state.seq = Number(contact.seq) || 0
   state.draft = contact.draft ?? ''
   contact.unread = 0
@@ -777,9 +1124,11 @@ function openChat(contact) {
 function openContact(chatId) {
   const target = state.contacts.find((item) => item.chatId === chatId)
   if (!target) return
+  // 切会话前取消录音（麦克风不能跨会话继续录，实现要点 8.5）
+  voiceSession.cancelAll()
   persistMessages()
   state.activeChatId = target.chatId
-  state.messages = target.messages
+  // state.messages 是只读访问器，跟着 activeChatId 走，不用再手工换别名（P1-6）
   state.seq = Number(target.seq) || 0
   state.draft = target.draft ?? ''
   target.unread = 0
@@ -797,99 +1146,181 @@ function openArchiveDb() {
 /** 把一批消息写进归档（异步、失败不打扰用户）。 */
 async function archiveMessages(chatId, list) {
   if (list.length === 0 || !('indexedDB' in window)) return
+  let db = null
   try {
-    const db = await openArchiveDb()
+    db = await openArchiveDb()
     await new Promise((resolve, reject) => {
       const tx = db.transaction(MESSAGE_STORE, 'readwrite')
       const store = tx.objectStore(MESSAGE_STORE)
-      for (const item of list) store.put({ ...item, key: archiveKey(chatId, item.seq) })
+      // 归档键带 at（archive.mjs 新签名）：seq 重置时同一 seq 的不同消息不会互相覆盖（P1-7）
+      for (const item of list) store.put({ ...item, key: archiveKey(chatId, item.seq, item.at) })
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
     })
   } catch (error) {
     state.debug.lastError = `archive: ${error?.message ?? error}`
+  } finally {
+    // 每次 openArchiveDb() 都是新连接：用完必须关，否则归档/裁剪多次后连接堆积
+    try { db?.close() } catch {}
   }
 }
 
-/** 读某对话比 beforeSeq 更早的一页（升序）。 */
+/**
+ * 读某对话比 beforeSeq 更早的一页（升序）。
+ *
+ * 收够一页就停：旧版会把整个对话区间扫完才结束，900 条时打开一次要遍历整库（P1-7）。
+ */
 async function readOlderMessages(chatId, beforeSeq, pageSize = 50) {
   if (!('indexedDB' in window)) return []
   const db = await openArchiveDb()
-  const prefix = String(chatId)
-  const range = IDBKeyRange.bound(`${prefix}|`, `${prefix}|~`, false, false)
-  const rows = await new Promise((resolve, reject) => {
-    const tx = db.transaction(MESSAGE_STORE, 'readonly')
-    const store = tx.objectStore(MESSAGE_STORE)
-    const found = []
-    const request = store.openCursor(range, 'prev')
-    request.onsuccess = () => {
-      const cursor = request.result
-      if (!cursor) return resolve(found)
-      const value = cursor.value
-      if (Number(value?.seq) < Number(beforeSeq) && found.length < Math.max(pageSize * 4, pageSize)) {
-        found.push(value)
+  try {
+    const prefix = String(chatId)
+    const range = IDBKeyRange.bound(`${prefix}|`, `${prefix}|~`, false, false)
+    // 多收几倍再让 pickOlder 去重/截页：同一 (chatId,seq) 可能有 at 不同的归档记录，
+    // 只按 pageSize 收会因去重后不足一页而误判"没有更早的了"。
+    const want = Math.max(pageSize * 4, pageSize, 1)
+    const rows = await new Promise((resolve, reject) => {
+      const tx = db.transaction(MESSAGE_STORE, 'readonly')
+      const store = tx.objectStore(MESSAGE_STORE)
+      const found = []
+      const request = store.openCursor(range, 'prev')
+      request.onsuccess = () => {
+        const cursor = request.result
+        if (!cursor) return resolve(found)
+        const value = cursor.value
+        if (Number(value?.seq) < Number(beforeSeq)) {
+          found.push(value)
+          // 收满一页（含去重余量）就 break，不再继续扫
+          if (found.length >= want) return resolve(found)
+        }
+        cursor.continue()
       }
-      cursor.continue()
-    }
-    request.onerror = () => reject(request.error)
-  })
-  const page = pickOlder(rows, beforeSeq, pageSize)
-  return page.map(({ key, ...message }) => message)
+      request.onerror = () => reject(request.error)
+    })
+    const page = pickOlder(rows, beforeSeq, pageSize)
+    return page.map(({ key, ...message }) => message)
+  } finally {
+    // 用完即关：归档连接不常驻（P1-7）
+    try { db.close() } catch {}
+  }
 }
 
 /**
- * 加载更早的一页消息（从归档里取）。
+ * 加载更早的一页消息（实现要点 8.4，两级加载）。
+ *
+ * 1) 内存页：窗口起点之前还有被 DOM 上限卸载的消息 → `olderFromMemory` 取 20 条补回 DOM；
+ * 2) 归档页：内存到底 → `readOlderMessages` 取 50 条，原地前插内存 + `prependMessages`；
+ * 3) 归档 0 条/不足一页 → `setHasOlder(false)`，顶部哨兵不再反复读库。
  *
  * 只改内存、不写回 localStorage：写回会立刻又被上限裁掉，等于白读。
- * 滚动位置按"高度差"补偿，避免加载后视口跳走。
+ * 滚动位置由 ChatView.prependMessages 同步做高度补偿，这里不再手工动 scrollTop。
  */
 async function loadOlderMessages(contact) {
   if (!contact || state.loadingOlder) return
-  const oldestSeq = Number(contact.messages[0]?.seq) || 0
-  if (oldestSeq <= 0) return
+  if (state.view !== 'chat' || !chatView || chatView.chatId !== contact.chatId) return
   state.loadingOlder = true
-  const list = el.view.querySelector('.chat-list')
-  const beforeHeight = list ? list.scrollHeight : 0
-  const beforeScroll = list ? list.scrollTop : 0
   try {
-    const older = await readOlderMessages(contact.chatId, oldestSeq, 50)
-    if (older.length === 0) return
-    contact.messages = [...older, ...contact.messages]
-    if (contact.chatId === state.activeChatId) state.messages = contact.messages
-    render()
-    requestAnimationFrame(() => {
-      const next = el.view.querySelector('.chat-list')
-      if (!next) return
-      next.scrollTop = beforeScroll + (next.scrollHeight - beforeHeight)
-    })
+    // 1) 内存：窗口起点之前还有没挂载的消息（DOM 上限从顶部卸载过）
+    const windowKey = firstMountedMessageKey()
+    if (windowKey) {
+      const memoryPage = olderFromMemory(contact.messages, windowKey, 20)
+      if (memoryPage.length > 0) {
+        chatView.prependMessages(memoryPage)
+        syncChatWindowState()
+        return
+      }
+    }
+    // 2) 归档：用"窗口第一条里最早的 seq>0"当游标（seq=0 乐观消息不能当游标，P1-7）
+    const windowIndex = windowKey
+      ? contact.messages.findIndex((item) => nodeKey(item) === windowKey)
+      : 0
+    let beforeSeq = 0
+    for (let index = windowIndex >= 0 ? windowIndex : 0; index < contact.messages.length; index += 1) {
+      const seq = Number(contact.messages[index]?.seq) || 0
+      if (seq > 0) {
+        beforeSeq = seq
+        break
+      }
+    }
+    if (beforeSeq <= 0) {
+      chatView.setHasOlder(false)
+      return
+    }
+    const older = await readOlderMessages(contact.chatId, beforeSeq, 50)
+    if (older.length === 0) {
+      chatView.setHasOlder(false)
+      return
+    }
+    // 归档里可能混着已在前端内存里的记录（旧键/重读），按去重索引过滤，避免内存重复
+    const index = dedupeIndexFor(contact)
+    const fresh = older.filter((message) => !index.has(dedupeKey(message)))
+    if (fresh.length === 0) {
+      chatView.setHasOlder(false)
+      return
+    }
+    // 原地前插（P1-6）：trimMessages 受 chatWindowStartKey 保护，不会把刚加载的历史裁掉
+    contact.messages.splice(0, 0, ...fresh)
+    indexMessages(contact, fresh)
+    chatView.prependMessages(fresh)
+    syncChatWindowState()
+    // 归档返回不足一页 = 到底了（实现要点 8.4 第 3 条）
+    if (pageExhausted(older, 50)) chatView.setHasOlder(false)
   } catch (error) {
     state.debug.lastError = `loadOlder: ${error?.message ?? error}`
+    // 交给 ChatView 处理加载失败（它会解除自己的 loading 标志，避免顶部哨兵永久卡死）
+    throw error
   } finally {
     state.loadingOlder = false
   }
 }
 
+/**
+ * 聊天窗口当前挂载的第一条消息 key（trimProtected 的保护点 + 两级加载游标）。
+ *
+ * 由 syncChatWindowState() 在 mount / append / insertSorted / prepend 之后维护；
+ * 空字符串表示“不保护”（没在聊天页 / 全部消息都已挂载）。
+ */
+let chatWindowStartKey = ''
+
+/**
+ * 内存裁剪：超出 MAX_LOCAL_MESSAGES 的最旧消息先归档，再从内存原地删掉。
+ *
+ * 用 splice 而不是换数组：state.messages 现在是只读访问器，换引用会让
+ * 聊天页/其它拿着旧数组的地方看到"没裁剪"的列表（P1-6）。
+ * 必须先归档再删，保证被裁掉的消息 reload 后能从上滑加载里翻回来（P0-1）。
+ *
+ * 裁剪量受 trimProtected 约束（P1-7）：聊天窗口起点及之后的消息不能裁，
+ * 否则用户上滑刚加载出来的历史会在下一轮裁剪时凭空消失。
+ */
+function trimMessages(contact) {
+  if (!contact) return 0
+  const list = contact.messages
+  if (!Array.isArray(list) || list.length <= MAX_LOCAL_MESSAGES) return 0
+  const { removable } = trimProtected(list, MAX_LOCAL_MESSAGES, chatWindowStartKey)
+  if (removable <= 0) return 0
+  const overflow = list.slice(0, removable)
+  void archiveMessages(contact.chatId, overflow)
+  list.splice(0, removable)
+  unindexMessages(contact, overflow)
+  return removable
+}
+
+/**
+ * 当前会话的消息/水位/草稿落盘（防抖）。
+ *
+ * 同时做内存裁剪；落盘本身延迟 400ms 合并（P2），不再每条消息同步写大 JSON。
+ * 不再写旧版单对话键 `pod.chat.private.messages`：消息按联系人分键存（P0-1）。
+ */
 function persistMessages() {
-  // 超出内存上限的旧消息：先归档到 IndexedDB，再从内存裁掉。
-  // 这样"翻不到更早"就变成"往上滚一点就能加载"。
-  const { keep, overflow } = splitOverflow(state.messages, MAX_LOCAL_MESSAGES)
-  if (overflow.length > 0) {
-    const chatId = activeContact()?.chatId ?? ''
-    if (chatId) void archiveMessages(chatId, overflow)
-  }
-  state.messages = keep
   const contact = activeContact()
-  if (contact) {
-    contact.messages = state.messages
-    contact.seq = state.seq
-    contact.draft = state.draft ?? ''
-    if (state.messages.length > 0) {
-      contact.lastAt = Number(state.messages[state.messages.length - 1]?.at) || contact.lastAt || 0
-    }
-    persistContacts()
+  if (!contact) return
+  trimMessages(contact)
+  contact.seq = Number(state.seq) || 0
+  contact.draft = state.draft ?? ''
+  if (contact.messages.length > 0) {
+    contact.lastAt = Number(contact.messages[contact.messages.length - 1]?.at) || contact.lastAt || 0
   }
-  write(LS.messages, JSON.stringify(state.messages))
-  write(LS.seq, String(state.seq))
+  persistContact(contact)
 }
 
 /** 生成一个没被任何联系人用过的 8 位数字 chatId。 */
@@ -912,14 +1343,21 @@ function allMessagesCount() {
 /** 清空所有联系人的消息（不动联系人本身）。 */
 function clearAllMessages() {
   for (const contact of state.contacts) {
-    contact.messages = []
+    // 原地清空，不换数组引用（state.messages 访问器/聊天页都指着同一个数组，P1-6）
+    contact.messages.length = 0
     contact.seq = 0
     contact.unread = 0
+    resetDedupeIndex(contact)
+    markMessagesDirty(contact.chatId)
   }
-  state.messages = []
   state.seq = 0
-  persistContacts()
-  persistMessages()
+  markContactsDirty()
+  // 破坏性操作：立刻落盘，别等防抖（用户清空后可能马上刷新/被杀）
+  flushPersist()
+  // 录音/待发语音不能指向已清空的会话；聊天页实例也一并销毁（实现要点 8.5）
+  voiceSession.cancelAll()
+  clearAllPendingVoices()
+  destroyChatView()
 }
 
 function persistNotes() {
@@ -981,6 +1419,10 @@ async function relayLogin({ url, accountId, nickname, password, serverPassword, 
 
 /** 退出登录：清本机凭据。数据都在中继上，重新登录就能回来。 */
 function relayLogout() {
+  // 录音/待发语音/聊天页实例都不能跨登录态存活（实现要点 8.5）
+  voiceSession.cancelAll()
+  clearAllPendingVoices()
+  destroyChatView()
   state.token = ''
   state.relayAccount = ''
   write(LS.token, '')
@@ -995,7 +1437,6 @@ function relayLogout() {
   }
   setConn('offline')
   setStatus('已退出登录')
-  render()
 }
 
 /** 注销账号流程：密码确认 → 调云端删除 → 清本机 → 回登录页。 */
@@ -1028,11 +1469,15 @@ async function deleteRelayAccount(password) {
   for (const contact of state.contacts) {
     write(contactStorageKey(contact.chatId), '[]')
   }
+  // 录音/待发语音/聊天页实例先释放（实现要点 8.5）
+  voiceSession.cancelAll()
+  clearAllPendingVoices()
+  destroyChatView()
   state.contacts = []
   state.activeChatId = ''
-  state.messages = []
-  persistContacts()
-  persistMessages()
+  // state.messages 是只读访问器：contacts 清空后自然为空，不用再赋值（P1-6）
+  markContactsDirty()
+  flushPersist()
   relayLogout()
 }
 
@@ -1138,12 +1583,13 @@ async function refreshRelayContacts() {
     if (!sameIds && !state.contacts.some((item) => item.chatId === state.activeChatId)) {
       const first = state.contacts[0]
       state.activeChatId = first?.chatId ?? ''
-      state.messages = first?.messages ?? []
+      // state.messages 是只读访问器，跟着 activeChatId 走（P1-6）
       state.seq = Number(first?.seq) || 0
       if (state.view === 'chat') state.view = 'list'
     }
     persistContacts()
-    render()
+    // 联系人名字/头像/群成员可能变了：聊天页持久行要重建（实现要点 8.2 末行）
+    refreshChatRows()
   } catch {
     // 拉失败不影响主流程，下次 state 帧再拉
   }
@@ -1168,7 +1614,7 @@ async function createRelayContact(name) {
     const created = state.contacts.find((item) => item.chatId === String(body.chatId))
     if (created) {
       state.activeChatId = created.chatId
-      state.messages = created.messages
+      // state.messages 是只读访问器，跟着 activeChatId 走（P1-6）
       state.seq = Number(created.seq) || 0
       state.draft = ''
     }
@@ -1196,9 +1642,12 @@ async function deleteRelayContact(chatId) {
     if (index >= 0) {
       const [removed] = state.contacts.splice(index, 1)
       write(contactStorageKey(removed.chatId), '[]')
+      // 这个会话的待发语音 / 聊天页实例一起清掉（实现要点 8.5）
+      setPendingVoiceForChat(removed.chatId, null)
+      if (chatView && chatView.chatId === removed.chatId) destroyChatView()
       const next = state.contacts[0]
       state.activeChatId = next?.chatId ?? ''
-      state.messages = next?.messages ?? []
+      // state.messages 是只读访问器，跟着 activeChatId 走（P1-6）
       state.seq = Number(next?.seq) || 0
       state.draft = next?.draft ?? ''
       persistContacts()
@@ -1207,7 +1656,6 @@ async function deleteRelayContact(chatId) {
       state.view = 'list'
     }
     setStatus('联系人已删除')
-    render()
   } catch (error) {
     setStatus(error.message)
     render()
@@ -1253,9 +1701,15 @@ async function sendText(text, attachments = []) {
     pending: true,
   }
   contact.messages.push(local)
-  if (contact.chatId === state.activeChatId) state.messages = contact.messages
+  indexMessages(contact, [local])
   persistMessages()
-  render()
+  // 聊天页只 append 一行；其它页面照旧整页 render（实现要点 8.2）
+  if (state.view === 'chat' && chatView && chatView.chatId === contact.chatId) {
+    chatView.appendMessage(local)
+    syncChatWindowState()
+  } else {
+    render()
+  }
 
   try {
     const res = await fetch(`${state.server}/send`, {
@@ -1265,16 +1719,40 @@ async function sendText(text, attachments = []) {
     })
     const body = await res.json().catch(() => null)
     if (!res.ok || !body?.ok) throw new Error(body?.message ?? body?.error ?? `HTTP ${res.status}`)
-    local.pending = false
-    local.seq = Number(body.seq) || 0
+    // P0-2：结算乐观消息——补上服务器 seq；中继回包带 at 时覆盖本地 at。
+    // 不覆盖的话本地 at 和服务器 at 不同，重连回放拿 seq 对不上，自己的消息会重复。
+    const previousKey = dedupeKey(local)
+    const settled = settleOptimistic(contact.messages, {
+      clientMsgId,
+      seq: Number(body.seq) || 0,
+      at: Number(body.at) || 0,
+    })
+    if (settled) {
+      // dedupeKey 从 c:<clientMsgId> 变成 s:<chatId>|<seq>，索引必须跟着换键
+      const index = dedupeIndexFor(contact)
+      index.delete(previousKey)
+      index.set(dedupeKey(settled), settled)
+      // 服务器 at 可能和本地 at 不同，顺序会漂：原地重排，保持内存顺序与显示一致
+      contact.messages.sort(compareMessages)
+    }
     persistMessages()
-    render()
+    // 成功只更新这一行（发送中 → 已发送），不整页重建（实现要点 8.2）
+    if (state.view === 'chat' && chatView && chatView.chatId === contact.chatId) {
+      chatView.updateMessage(local)
+      syncChatWindowState()
+    } else {
+      render()
+    }
     showTyping()
   } catch (error) {
-    local.pending = false
-    local.failed = true
+    // P0-2/P3：失败只把这一条标红，不重建列表
+    failOptimistic(contact.messages, clientMsgId)
     persistMessages()
-    render()
+    if (state.view === 'chat' && chatView && chatView.chatId === contact.chatId) {
+      chatView.updateMessage(local)
+    } else {
+      render()
+    }
     // fetch 失败的原文是 "Failed to fetch"，换成能懂的话
     throw new Error(error instanceof TypeError ? '网络不可用，消息未发送' : String(error?.message ?? error))
   }
@@ -1287,9 +1765,13 @@ function showTyping() {
   if (typingTimer) clearTimeout(typingTimer)
   typingTimer = setTimeout(() => {
     typingTimer = null
-    state.typing = false
-    render()
+    clearTyping()
   }, TYPING_TIMEOUT_MS)
+  // 聊天页只切 typing 行，不整页重建（实现要点 8.2）
+  if (state.view === 'chat' && chatView) {
+    chatView.setTyping(true)
+    return
+  }
   render()
 }
 
@@ -1299,16 +1781,11 @@ function clearTyping() {
     typingTimer = null
   }
   state.typing = false
-}
-
-/**
- * 消息去重键。
- *
- * 不能只看 seq：桥接重启后编号会重来，新旧 seq 可能撞车。
- * 加上 chatId / 时间戳 / 文本前缀后，重复投递能认出、真新消息不会误杀。
- */
-function messageKey(item) {
-  return `${item.chatId ?? ''}|${item.seq}|${item.at ?? 0}|${String(item.text ?? '').slice(0, 40)}`
+  // 旧实现 clearTyping 不 render；聊天页只更新 typing 行
+  if (state.view === 'chat' && chatView) {
+    chatView.setTyping(false)
+    return
+  }
 }
 
 function applyMessage(message) {
@@ -1321,39 +1798,82 @@ function applyMessage(message) {
     state.debug.filtered += 1
     return
   }
-  // 去重放在最前面：重连时会把每个对话最近 50 条重发一遍，
-  // 非当前对话之前没做去重，导致每次重连都重复入账、未读固定增长。
-  const key = messageKey(message)
-  if (contact.messages.some((item) => messageKey(item) === key)) return
+  // 去重 + 重连回放（P0-2）：dedupeKey 已在索引里命中就更新那一条，不再重复入账。
+  // 典型场景：自己发的消息本地已按 clientMsgId 入账，重连回放回来的服务端副本
+  // 没有 clientMsgId 但有 seq；此时两者的 dedupeKey 都是 s:<chatId>|<seq>，
+  // 命中后把服务器 at/附件/mentions 覆盖到本地那条上（旧版这里会重复成两条）。
+  const index = dedupeIndexFor(contact)
+  const key = dedupeKey(message)
+  const existing = index.get(key)
+  if (existing) {
+    const target = findReplayTarget(contact.messages, message) ?? existing
+    // 只更新「本地乐观消息的服务器副本」：它带 clientMsgId、刚拿到 seq。
+    // 其它同键消息是重复投递，直接丢弃——seq 回绕时不能用新正文覆盖旧历史。
+    if (!String(target.clientMsgId ?? '')) return
+    let changed = false
+    if (Number(message.at) > 0 && Number(target.at) !== Number(message.at)) {
+      target.at = Number(message.at)
+      changed = true
+    }
+    if (typeof message.text === 'string' && target.text !== message.text) {
+      target.text = message.text
+      changed = true
+    }
+    if (Array.isArray(message.attachments)) {
+      target.attachments = message.attachments
+      changed = true
+    }
+    if (Array.isArray(message.mentions)) {
+      target.mentions = message.mentions
+      changed = true
+    }
+    if (message.sender && typeof message.sender === 'object') target.sender = message.sender
+    if (target.pending || target.failed) {
+      // 能回放说明服务器已经收下了：清掉"发送中/发送失败"标记
+      target.pending = false
+      delete target.failed
+      changed = true
+    }
+    // 回放不是新消息：不累加未读、不弹通知（P1-5）
+    if (!changed) return
+    // at 变了顺序可能变：原地重排，然后只落盘这个会话
+    contact.messages.sort(compareMessages)
+    persistContact(contact)
+    // 聊天页只更新这一行（updateMessage 内容变了会整行换，但不动其它行，实现要点 8.2）
+    if (contact.chatId === state.activeChatId && state.view === 'chat' && chatView) {
+      chatView.updateMessage(target)
+    }
+    return
+  }
 
   // 不是当前打开的那个对话：只累加未读，消息进它的缓存
   if (contact.chatId !== state.activeChatId || state.view !== 'chat') {
-    contact.messages.push(message)
-    contact.messages.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.seq - b.seq)
-    {
-      const { keep, overflow } = splitOverflow(contact.messages, MAX_LOCAL_MESSAGES)
-      if (overflow.length > 0) void archiveMessages(contact.chatId, overflow)
-      contact.messages = keep
-    }
-    if (message.role === 'agent') {
+    if (!insertSorted(contact.messages, message, { hasDuplicate: (itemKey) => index.has(itemKey) })) return
+    index.set(key, message)
+    // 裁剪用统一入口：先归档再从内存原地删（P0-1/P1-6）
+    trimMessages(contact)
+    // 未读/通知按 shouldCountUnread 判定（P1-5）：群聊里别人用客户端发的消息是
+    // role:'user' + sender.account，写死 role==='agent' 会漏角标/漏通知。
+    if (shouldCountUnread(message, state.relayAccount)) {
       contact.unread = (Number(contact.unread) || 0) + 1
       contact.lastAt = Number(message.at) || contact.lastAt || 0
       notify(message.text, contact.name, contact.chatId)
     }
-    persistContacts()
-    render()
+    // 消息 + 元数据都变了：只标记这个会话（P2 单会话写入）
+    persistContact(contact)
+    // 聊天页收的是别的会话：聊天页 DOM 不用动（只是角标/预览变化），
+    // 其它页面才需要重建（SSE 批处理下会合并成一次 render）
+    if (state.view !== 'chat') requestPageRender()
     return
   }
 
-  state.messages.push(message)
+  if (!insertSorted(contact.messages, message, { hasDuplicate: (itemKey) => index.has(itemKey) })) return
+  index.set(key, message)
   state.debug.applied += 1
-  // 排序：**先按时间**，seq 只做同一毫秒的兜底。
-  // 不能只按 seq——不同对话各有自己的数轴（private 到过 700 多，自己的才 20 几），
-  // 混在一起排会把旧对话的消息插到中间，表现为"新消息显示在错误的位置"。
-  state.messages.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.seq - b.seq)
   if (message.seq > state.seq) state.seq = message.seq
 
-  if (message.role === 'agent') {
+  // 未读/通知按 shouldCountUnread 判定（P1-5）
+  if (shouldCountUnread(message, state.relayAccount)) {
     clearTyping()
     notify(message.text, contact.name, contact.chatId)
   }
@@ -1364,7 +1884,13 @@ function applyMessage(message) {
     state.debug.lastError = `persist: ${error?.message ?? error}`
   }
   try {
-    render()
+    // 聊天页只增量插一行（实现要点 8.2）；其它页面才整页 render
+    if (state.view === 'chat' && chatView) {
+      chatView.insertSorted(message)
+      syncChatWindowState()
+    } else {
+      render()
+    }
   } catch (error) {
     state.debug.lastError = `render: ${error?.message ?? error}`
   }
@@ -1386,6 +1912,37 @@ function notify(text, who = '', chatId = '') {
     new Notification(name || 'Pod', { body: body.slice(0, 120) })  // 网页通知不支持精确跳转
   } catch {
     // 通知失败不影响主流程
+  }
+}
+
+// ── SSE UI 批处理（P5）────────────────────────────────
+// 一次网络 chunk 里可能连着十几条 msg 帧；逐帧整页 render 在低端机会明显抖动。
+// 这里把“同一次 read 内的完整帧”合并成一次页面级 render。
+// 聊天页本身走 ChatView 增量，不受影响；被合并的主要是非聊天页的列表预览/角标刷新。
+let sseBatchDepth = 0
+let sseBatchDirty = false
+
+/** 请求刷新页面级 UI：SSE 批处理期间合并成一次 render。 */
+function requestPageRender() {
+  if (sseBatchDepth > 0) {
+    sseBatchDirty = true
+    return
+  }
+  render()
+}
+
+function beginSseBatch() {
+  sseBatchDepth += 1
+}
+
+function endSseBatch() {
+  sseBatchDepth = Math.max(0, sseBatchDepth - 1)
+  if (sseBatchDepth > 0 || !sseBatchDirty) return
+  sseBatchDirty = false
+  try {
+    render()
+  } catch (error) {
+    state.debug.lastError = `render: ${error?.message ?? error}`
   }
 }
 
@@ -1436,11 +1993,16 @@ async function connect() {
       if (done) break
       buffer += decoder.decode(value, { stream: true })
       let index = buffer.indexOf('\n\n')
-      while (index >= 0) {
-        const block = buffer.slice(0, index)
-        buffer = buffer.slice(index + 2)
-        handleSseBlock(block)
-        index = buffer.indexOf('\n\n')
+      beginSseBatch()
+      try {
+        while (index >= 0) {
+          const block = buffer.slice(0, index)
+          buffer = buffer.slice(index + 2)
+          handleSseBlock(block)
+          index = buffer.indexOf('\n\n')
+        }
+      } finally {
+        endSseBatch()
       }
     }
   } catch (error) {
@@ -1475,7 +2037,7 @@ function handleSseBlock(block) {
     if (kind === 'welcome') {
       applyAccountProfile(frame.account)
       setConn('online')
-      render()
+      requestPageRender()
       void refreshRelayContacts()
     } else if (kind === 'msg') {
       applyMessage(frame.message)
@@ -1486,7 +2048,7 @@ function handleSseBlock(block) {
       clearTyping()
       setConn('offline')
       state.status = `连接已断开（${frame.reason ?? '未知原因'}），点「重新连接」`
-      render()
+      requestPageRender()
     }
   }
 }
@@ -1596,7 +2158,8 @@ function applyAccountProfile(account) {
   if (Object.keys(patch).length === 0) return
   state.profile = { ...state.profile, ...patch }
   write('pod.profile', JSON.stringify(state.profile))
-  render()
+  // 我的昵称/头像会显示在气泡上：聊天页持久行要重建（实现要点 8.2 末行）
+  refreshChatRows()
 }
 
 /**
@@ -1739,6 +2302,8 @@ function renderAuthGate() {
 }
 
 function render() {
+  // P0 度量：每次整页路由重建记一次，诊断页用来对比改造前后的重建次数。
+  state.debug.renders += 1
   // 未登录 = 整屏登录页（像 QQ）；登录后才有 tab 和顶栏
   if (!state.token) {
     if (el.tabs) el.tabs.hidden = true
@@ -1747,6 +2312,8 @@ function render() {
     if (el.conn) el.conn.hidden = true
     if (el.title) el.title.textContent = ''
     el.view.classList.remove('no-pad')
+    // 退出登录/登录失效：聊天页实例没有意义了，直接销毁，避免残留旧会话的行
+    destroyChatView()
     el.view.replaceChildren()
     renderAuthGate()
     return
@@ -1781,10 +2348,12 @@ function render() {
   for (const button of el.tabs.querySelectorAll('.tab')) {
     button.classList.toggle('active', button.dataset.tab === state.tab)
   }
+  // 聊天页走持久 DOM：在清空 el.view 之前交回 ChatView，不再整页重建（实现要点 8.1）
+  if (state.view === 'chat') return renderChatView()
+  // 离开聊天页：只 detach（节点随后被 replaceChildren 摘掉），不销毁实例
+  leaveChatView()
   el.view.replaceChildren()
 
-
-  if (state.view === 'chat') return renderChat()
   if (state.view === 'chat-settings') return renderChatSettings()
   if (state.view === 'group-create') return renderGroupCreate()
   if (state.view === 'group-files') return renderGroupFiles()
@@ -1890,7 +2459,8 @@ function renderMessages() {
         makeNode('div', { class: 'row-title', text: contact.name || 'agent' }),
         makeNode('div', {
           class: 'row-sub',
-          text: last ? `${last.role === 'agent' ? '' : '我：'}${previewText(last)}` : '还没有消息',
+          // 群聊里"别人发"的消息也是 role:'user' + sender.account，用 isMine 判断才准（P1-5）
+          text: last ? `${isMine(last, state.relayAccount) ? '我：' : ''}${previewText(last)}` : '还没有消息',
         }),
       ),
       unread > 0
@@ -1986,7 +2556,7 @@ function navBack() {
   const contact = state.contacts.find((item) => item.chatId === entry.activeChatId)
   if (contact) {
     state.activeChatId = contact.chatId
-    state.messages = contact.messages
+    // state.messages 是只读访问器，跟着 activeChatId 走（P1-6）
     state.seq = Number(contact.seq) || 0
     state.draft = contact.draft ?? ''
   }
@@ -2012,171 +2582,6 @@ window.__podBack = () => {
 function fmtDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0))
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
-}
-
-/**
- * 语音气泡：播放/暂停 + 进度条 + 时长。
- *
- * 音频本体走文件通道（和图片一样），首次点播放时才下载。
- * 时长优先用消息里带的值（录音端记的），音频元数据加载好之后以实际为准。
- */
-function voiceBubble(attachment) {
-  const hintTotal = Math.max(0, Number(attachment.duration) || 0)
-  const audio = makeNode('audio', { preload: 'none' })
-  const button = makeNode('button', { type: 'button', class: 'voice-play', text: '▶' })
-  const fill = makeNode('div', { class: 'voice-fill' })
-  const bar = makeNode('div', { class: 'voice-bar' }, fill)
-  const label = makeNode('span', { class: 'voice-time', text: fmtDuration(hintTotal) })
-  let objectUrl = ''
-  let playing = false
-
-  function currentTotal() {
-    return Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : hintTotal
-  }
-
-  function sync() {
-    const total = currentTotal()
-    const cur = playing ? audio.currentTime || 0 : 0
-    fill.style.width = total > 0 ? `${Math.min(100, (cur / total) * 100)}%` : '0%'
-    label.textContent = fmtDuration(playing ? cur : total)
-  }
-
-  async function ensureSource() {
-    if (objectUrl) return true
-    // 点播放 = 用户明确要听：auto=false，下载后一定存本地
-    const local = await resolveFileUrl(attachment.id, attachment, { auto: false })
-    if (!local) {
-      setStatus('语音已过期（中继上已删除）')
-      return false
-    }
-    objectUrl = local
-    audio.src = local
-    return true
-  }
-
-  button.addEventListener('click', async () => {
-    if (playing) {
-      audio.pause()
-      playing = false
-      button.textContent = '▶'
-      sync()
-      return
-    }
-    if (!(await ensureSource())) return
-    try {
-      await audio.play()
-      playing = true
-      button.textContent = '⏸'
-    } catch {
-      setStatus('播放失败（格式可能不受支持）')
-    }
-  })
-
-  audio.addEventListener('timeupdate', () => { if (playing) sync() })
-  audio.addEventListener('ended', () => {
-    playing = false
-    button.textContent = '▶'
-    try { audio.currentTime = 0 } catch {}
-    sync()
-  })
-
-  // 点进度条跳转
-  bar.addEventListener('click', (event) => {
-    if (!objectUrl) return
-    const total = currentTotal()
-    if (!(total > 0)) return
-    const rect = bar.getBoundingClientRect()
-    if (!rect.width) return
-    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
-    try { audio.currentTime = ratio * total } catch {}
-    sync()
-  })
-
-  return makeNode('div', { class: 'voice-bubble' }, button, bar, label, audio)
-}
-
-/** 把一条消息里的附件渲染成节点：图片内联（含 GIF，浏览器原生播放），其它是文件卡片。 */
-function attachmentNodes(attachments, persist = true) {
-  const list = Array.isArray(attachments) ? attachments : []
-  return list.map((attachment) => {
-    const url = fileUrl(attachment)
-    const mime = String(attachment.mime ?? '')
-    // 语音单独渲染成播放条，不当文件卡片
-    if (mime.startsWith('audio/')) return voiceBubble(attachment)
-    const isImage = mime.startsWith('image/')
-    if (isImage) {
-      const img = makeNode('img', { alt: attachment.name ?? '', loading: 'lazy' })
-      // 先给一个服务端直链兜底，再异步换成已保存到本地的副本
-      img.src = url
-      void resolveFileUrl(attachment.id, attachment, { auto: persist }).then((localUrl) => {
-        if (localUrl) img.src = localUrl
-      })
-      // 不用 <a href>：WebView 里那是一次页面导航（历史多一页、返回键会重载 SPA），
-      // 而且 target=_blank 在 WebView 里打不开。改成应用内预览层，返回键也能分层处理。
-      img.classList.add('zoomable')
-      const holder = makeNode('div', { class: 'attach-image' }, img)
-      holder.addEventListener('click', (event) => {
-        event.preventDefault()
-        openImageViewer(img.currentSrc || img.src, attachment.name ?? '')
-      })
-      return holder
-    }
-    const card = makeNode('a', { class: 'attach-file', href: url, target: '_blank', rel: 'noreferrer', download: attachment.name ?? '' },
-      makeNode('div', { class: 'attach-icon', text: '📄' }),
-      makeNode('div', { class: 'attach-main' },
-        makeNode('div', { class: 'attach-name', text: attachment.name ?? '文件' }),
-        makeNode('div', { class: 'attach-size', text: fmtSize(attachment.size) })))
-    // 点击时先尝试存进本地文件库；存好后再交给浏览器下载，这样离线也有副本
-    card.addEventListener('click', (event) => {
-      if (card.dataset.saved === '1') return
-      event.preventDefault()
-      // 安卓 WebView 不处理下载：必须交给壳层的系统下载管理器，
-      // 否则点 apk/zip 这类"无法显示"的类型毫无反应（txt 只是被 WebView 内联打开，看着像正常）。
-      const native = nativeFs()
-      if (native?.downloadFile) {
-        native.downloadFile(url, attachment.name ?? 'file', attachment.mime ?? '')
-        card.dataset.saved = '1'
-        setStatus(`已开始下载：${attachment.name ?? 'file'}（在系统下载里查看）`)
-        return
-      }
-      void (async () => {
-        const localUrl = await resolveFileUrl(attachment.id, attachment, { auto: false })
-        card.dataset.saved = '1'
-        const link = makeNode('a', { href: localUrl || url, download: attachment.name ?? 'file' })
-        document.body.append(link)
-        link.click()
-        link.remove()
-      })()
-    })
-    return card
-  })
-}
-
-/** 气泡内容：文本在上、附件在下。 */
-function bubbleNodes(message, contact = null) {
-  const nodes = []
-  // 群聊：把结构化 mentions 显示出来，否则只看正文根本不知道 @ 了谁
-  const mentions = Array.isArray(message.mentions) ? message.mentions : []
-  if (mentions.length > 0) {
-    const members = contact?.kind === 'group' && Array.isArray(contact.members) ? contact.members : []
-    const nameOf = (id) => {
-      const found = members.find((member) => String(member.type === 'account' ? member.accountId ?? '' : member.chatId ?? '') === String(id))
-      return String(found?.name ?? '').trim() || String(id)
-    }
-    nodes.push(
-      makeNode('div', { class: 'bubble-mentions' },
-        ...mentions.map((id) => makeNode('span', { class: 'mention-tag', text: `@${nameOf(id)}` }))),
-    )
-  }
-  const text = String(message.text ?? '').trim()
-  if (text) nodes.push(makeNode('div', { class: 'bubble-text', text }))
-  // 自己发的文件不留本地副本（原件还在原处），只缓存收到的
-  const attachments = attachmentNodes(message.attachments, true)
-  if (attachments.length > 0) nodes.push(makeNode('div', { class: 'attach-list' }, ...attachments))
-  // 乐观更新的两种状态：发送中 / 发送失败（失败点气泡可重发）
-  if (message.pending) nodes.push(makeNode('div', { class: 'bubble-state', text: '发送中…' }))
-  if (message.failed) nodes.push(makeNode('div', { class: 'bubble-state failed', text: '⚠ 发送失败' }))
-  return nodes
 }
 
 /**
@@ -2233,7 +2638,8 @@ async function uploadFiles(fileList) {
   }
   state.uploading = true
   state.status = `上传中：${files[0].name}`
-  render()
+  // 聊天页只更新状态栏，不整页重建
+  applyStatusView()
   const scopeChat = activeContact()
   const fileScope = scopeChat?.kind === 'group' ? `group:${scopeChat.chatId}` : `chat:${scopeChat?.chatId ?? ''}`
   try {
@@ -2269,140 +2675,133 @@ async function uploadFiles(fileList) {
     state.status = `上传失败：${error.message}`
   } finally {
     state.uploading = false
-    render()
+    // 聊天页只更新状态栏 + 待发附件条，不整页重建
+    applyStatusView()
+    refreshChatPending()
   }
 }
+
+/**
+ * 待发语音按会话管理（实现要点 8.5）。
+ *
+ * voice-session 只交回 `{ blob, mime, durationMs }`；objectURL 由 app 创建并挂在
+ * `state.pendingVoiceByChat[chatId]` 上，发送成功/删除/替换时 revoke，避免内存泄漏。
+ * 聊天页只显示当前 chatId 的那条。
+ */
+function setPendingVoiceForChat(chatId, voice) {
+  const id = String(chatId ?? '')
+  if (!id) return
+  const previous = state.pendingVoiceByChat[id]
+  if (previous?.url) URL.revokeObjectURL(previous.url)
+  if (voice) state.pendingVoiceByChat[id] = voice
+  else delete state.pendingVoiceByChat[id]
+  if (state.view === 'chat' && chatView && chatView.chatId === id) {
+    chatView.setPendingVoice(state.pendingVoiceByChat[id] ?? null)
+  }
+}
+
+/** 清空所有会话的待发语音（退出登录/清空本机时用），objectURL 一并释放。 */
+function clearAllPendingVoices() {
+  for (const chatId of Object.keys(state.pendingVoiceByChat)) {
+    const voice = state.pendingVoiceByChat[chatId]
+    if (voice?.url) URL.revokeObjectURL(voice.url)
+  }
+  state.pendingVoiceByChat = {}
+}
+
+/**
+ * 录音会话（voice-session.mjs）——模块级单例，状态跨页面/重绘存活。
+ *
+ * 60 秒自动停提示、<500ms 丢弃提示都由 session 自己发，这里只负责把状态推给聊天页；
+ * 录音键点击必须同步栈调 `voiceSession.toggle(chatId)`（见 chatViewContext.onToggleVoice）。
+ */
+const voiceSession = createVoiceSession({
+  onStateChange(snapshot) {
+    state.voiceRecording = snapshot
+    if (state.view === 'chat' && chatView) chatView.setVoiceRecording(snapshot)
+  },
+  onTick(elapsedMs) {
+    // 计时只改 ChatView 的独立节点文本，绝不触发列表变更
+    if (state.view === 'chat' && chatView) chatView.updateVoiceTick(elapsedMs)
+  },
+  onPendingVoice(chatId, voice) {
+    setPendingVoiceForChat(
+      chatId,
+      voice
+        ? {
+            blob: voice.blob,
+            mime: voice.mime,
+            durationMs: voice.durationMs,
+            url: URL.createObjectURL(voice.blob),
+          }
+        : null,
+    )
+  },
+  onStatus(text) {
+    setStatus(text)
+  },
+})
 
 /**
  * 录完的语音：先传到中继，再作为「带 duration 的附件消息」发出。
  *
  * 本地也存一份（录音是转瞬即逝的东西，不存就再也拿不回来）。
+ * 失败时抛错，由 sendPendingVoice 负责恢复待发语音（实现要点 8.5）。
  */
-async function sendVoice({ blob, mime, durationMs }) {
-  if (!state.token) {
-    setStatus('尚未登录')
-    return
-  }
-  if (!blob || blob.size === 0) {
-    setStatus('录音是空的，没发出去')
-    return
-  }
+async function uploadVoice({ blob, mime, durationMs }) {
+  if (!state.token) throw new Error('尚未登录')
+  if (!blob || blob.size === 0) throw new Error('录音是空的')
   const seconds = Math.max(0.1, Math.round(durationMs / 100) / 10)
   const type = mime || 'audio/webm'
   const name = `voice-${Math.round(seconds)}s.webm`
-  try {
-    setStatus('语音发送中…')
-    const res = await fetch(`${state.server}/upload`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${state.token}`,
-        'x-file-name': encodeURIComponent(name),
-        'content-type': type,
-      },
-      body: blob,
-    })
-    const body = await res.json().catch(() => null)
-    if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
-    void saveClientFile(body.id, blob, { name, mime: type }).catch(() => {})
-    await sendText('', [{ id: body.id, name, size: blob.size, mime: type, duration: seconds }])
-    setStatus('')
-  } catch (error) {
-    setStatus(`语音发送失败：${error.message}`)
-  }
+  const res = await fetch(`${state.server}/upload`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${state.token}`,
+      'x-file-name': encodeURIComponent(name),
+      'content-type': type,
+    },
+    body: blob,
+  })
+  const body = await res.json().catch(() => null)
+  if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
+  void saveClientFile(body.id, blob, { name, mime: type }).catch(() => {})
+  await sendText('', [{ id: body.id, name, size: blob.size, mime: type, duration: seconds }])
 }
 
 /**
- * 录音状态放模块级：render() 会重建整页，闭包里的状态活不过一次重绘。
- * 这里的状态必须跨重绘存活，否则第二次点会当成"重新开始"。
+ * 发送当前会话的待发语音。
+ *
+ * 成功才真正清空（发送前先收掉 UI 防止重复点）；失败把 blob 挂回该会话待发区并提示，
+ * 录音不会像旧版那样一失败就永久丢失（实现要点 8.5）。
  */
-const voiceSession = { starting: null, handle: null, busy: false, startedAt: 0 }
-/** 当前渲染出来的计时节点；onTick 直接改它的文本，不触发 render */
-let voiceTickEl = null
-
-function voiceRecording() {
-  return Boolean(voiceSession.starting || voiceSession.handle)
-}
-
-function updateVoiceTick() {
-  if (!voiceTickEl) return
-  if (!voiceRecording()) return
-  const ms = voiceSession.startedAt ? Date.now() - voiceSession.startedAt : 0
-  voiceTickEl.textContent = `录音中 ${fmtDuration(ms / 1000)}…再点一次结束`
-}
-
-async function startVoice() {
-  if (!isVoiceSupported()) {
-    setStatus('当前环境不支持录音（需要 HTTPS 或 localhost）')
-    return
-  }
-  voiceSession.busy = true
-  voiceSession.startedAt = Date.now()
+async function sendPendingVoice() {
+  const contact = activeContact()
+  if (!contact) return
+  const chatId = contact.chatId
+  const voice = state.pendingVoiceByChat[chatId]
+  if (!voice) return
+  setPendingVoiceForChat(chatId, null)
   try {
-    // 必须在点击回调的调用栈里直接起录（Safari/iOS 要求 getUserMedia 处于用户手势中）
-    const pending = startRecording({
-      maxMs: MAX_DURATION_MS,
-      onTick: () => updateVoiceTick(),   // 不调 setStatus：那会重绘整页，闪烁就是这么来的
-    })
-    voiceSession.starting = pending
-    const handle = await pending
-    voiceSession.handle = handle ?? null
-    render()   // 按钮变 ■、计时节点出现（只这一次重绘）
-  } catch (error) {
-    voiceSession.starting = null
-    voiceSession.handle = null
-    setStatus(error?.message ?? '录音失败')
-  } finally {
-    voiceSession.busy = false
-  }
-}
-
-/** 结束当前录音；cancel=true 表示丢弃（不走待发送区）。 */
-async function stopVoice({ cancel = false } = {}) {
-  const pending = voiceSession.starting
-  const handle = voiceSession.handle
-  voiceSession.starting = null
-  voiceSession.handle = null
-  voiceSession.busy = true
-  voiceTickEl = null
-  try {
-    if (cancel) {
-      if (handle) handle.cancel()
-      else if (pending) (await pending)?.cancel()
-      setStatus('')
-      render()
-      return
-    }
-    const target = handle ?? (pending ? await pending : null)
-    if (!target) { render(); return }
-    const result = await target.stop()
-    if (!result) { render(); return }
-    // 太短的录音多半是误触（点了一下马上又点）
-    if (result.durationMs < 500) {
-      setStatus('录音太短，已丢弃')
-      render()
-      return
-    }
-    if (state.pendingVoice?.url) URL.revokeObjectURL(state.pendingVoice.url)
-    state.pendingVoice = {
-      blob: result.blob,
-      mime: result.mime,
-      durationMs: result.durationMs,
-      url: URL.createObjectURL(result.blob),
-    }
+    setStatus('语音发送中…')
+    await uploadVoice(voice)
     setStatus('')
-    render()
-  } finally {
-    voiceSession.busy = false
+  } catch (error) {
+    setStatus(`语音发送失败：${error?.message ?? error}`)
+    // restorePending 只是把 onPendingVoice 事件重新发一次，app 是 pending 的唯一存储
+    voiceSession.restorePending(chatId, {
+      blob: voice.blob,
+      mime: voice.mime,
+      durationMs: voice.durationMs,
+    })
   }
 }
 
-async function toggleVoice() {
-  if (voiceSession.busy) return        // 收尾中，忽略
-  if (voiceRecording()) {
-    await stopVoice()
-    return
-  }
-  await startVoice()
+/** 删除当前会话的待发语音（释放 objectURL）。 */
+function discardPendingVoice() {
+  const contact = activeContact()
+  if (!contact) return
+  setPendingVoiceForChat(contact.chatId, null)
 }
 
 /** 表情面板：点击即发；长按/右键删除。 */
@@ -2499,14 +2898,24 @@ async function deleteArchivedMessages(chatId) {
  * 文件库、动态、服务端漫游都不动。
  */
 async function clearChatMessages(contact) {
-  contact.messages = []
+  // 原地清空：不换数组引用（state.messages 访问器/聊天页都指着同一个数组，P1-6）
+  contact.messages.length = 0
   contact.unread = 0
+  resetDedupeIndex(contact)
+  // 正在录这个会话的语音就取消；该会话的聊天页实例直接销毁，避免残留行
+  try {
+    if (voiceSession.getState().chatId === contact.chatId) voiceSession.cancelAll()
+  } catch {
+    // 录音状态读失败不影响清空
+  }
+  if (chatView && chatView.chatId === contact.chatId) destroyChatView()
   if (state.activeChatId === contact.chatId) {
-    state.messages = contact.messages
     state.seq = Number(contact.seq) || 0
   }
+  persistContact(contact)
   persistContacts()
-  persistMessages()
+  // 破坏性操作：立刻落盘（清完可能马上刷新）
+  flushPersist()
   await deleteArchivedMessages(contact.chatId)
 }
 
@@ -2589,6 +2998,7 @@ function renderChatSettings() {
                     contact.avatar = dataUrl
                     persistContacts()
                     void pushGroupProfile(contact.chatId, { avatar: dataUrl })
+                    markChatRowsDirty()
                     setStatus('群头像已更新')
                     render()
                   })
@@ -2613,6 +3023,7 @@ function renderChatSettings() {
                   if (body?.ok) {
                     contact.name = body.name || next
                     persistContacts()
+                    markChatRowsDirty()
                     setStatus('群资料已保存')
                     render()
                   }
@@ -2733,11 +3144,14 @@ function renderChatSettings() {
         makeNode('button', {
           class: 'btn',
           onclick: async () => {
-            const ok = confirm(
-              `清空「${contact.name || contact.chatId}」的本机消息？\n\n` +
-              `将删除本机保存的 ${count} 条，删除后本机无法恢复。\n` +
-              '文件库、动态、服务端漫游都不受影响。',
-            )
+            const ok = await confirmDanger({
+              title: '清空本对话缓存',
+              message:
+                `清空「${contact.name || contact.chatId}」的本机消息？\n\n` +
+                `将删除本机保存的 ${count} 条，删除后本机无法恢复。\n` +
+                '文件库、动态、服务端漫游都不受影响。',
+              confirmText: '清空',
+            })
             if (!ok) return
             await clearChatMessages(contact)
             setStatus('本对话缓存已清空')
@@ -2754,8 +3168,12 @@ function renderChatSettings() {
           makeNode('div', { class: 'actions' },
             makeNode('button', {
               class: 'btn',
-              onclick: () => {
-                if (!confirm(`解散「${contact.name || contact.chatId}」？\n\n群会从所有人列表里消失，群消息按保留期自然过期。`)) return
+              onclick: async () => {
+                const ok = await confirmDanger({
+                  title: '解散群聊',
+                  message: `解散「${contact.name || contact.chatId}」？\n\n群会从所有人列表里消失，群消息按保留期自然过期。`,
+                })
+                if (!ok) return
                 void dissolveGroup(contact.chatId).catch((error) => {
                   setStatus(`解散失败：${error.message}`)
                   render()
@@ -2984,268 +3402,292 @@ function chatDisplay(contact) {
 function setChatDisplay(contact, key, value) {
   contact.display = { ...chatDisplay(contact), [key]: value }
   persistContacts()
+  // 头像/typing 显示开关会影响已挂载行：持久行显式重建（实现要点 8.2 末行）
+  refreshChatRows()
+}
+
+// ── 聊天页（持久 DOM + 增量，实现要点 6/8）─────────────────────────
+//
+// 旧 renderChat() 每次状态变化都把整个聊天页重建一遍（280 条 ≈ 2000+ 元素），
+// 滚动位置还会被 120ms 定时器强制拉回底部。现在聊天页交给 chat-view.mjs：
+//   · `.chat` / `.chat-list` / 输入区 / 工具按钮只建一次，状态变化只改对应节点；
+//   · 消息行按 key 增量 append/insertSorted/prepend/update，不重建列表；
+//   · 首屏窗口 40 条、上滑两级加载、DOM 挂载上限 200；
+//   · 昵称/头像/显示开关变化用 refreshRows() 显式刷新持久行。
+// 实现要点：docs/聊天页增量渲染实现要点.md 第 6、8 节。
+
+/**
+ * 消息行构建器：voiceBubble / attachmentNodes / bubbleNodes / buildMessageRow 等
+ * 已从本文件平移到 message-rows.mjs（实现要点第 5 节），这里注入 app.js 的现有能力。
+ */
+const rowBuilders = createRowBuilders({
+  makeNode,
+  avatarNode,
+  fmtSize,
+  fmtDuration,
+  fileUrl,
+  resolveFileUrl,
+  openImageViewer,
+  setStatus,
+  nativeFs,
+  state,
+  getDisplay: chatDisplay,
+  isMine,
+  // 等价旧 renderChat 内联的头像点击四步
+  onAvatarClick: (mine) => {
+    state.profileWho = mine ? 'me' : 'agent'
+    navPush()
+    state.view = 'profile'
+    render()
+  },
+})
+
+/** 当前聊天页的 ChatView 实例；null = 还没建 / 已销毁。 */
+let chatView = null
+
+/** 高精度计时：优先 performance.now，测试/老环境退回 Date.now。 */
+function nowMs() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
+}
+
+/** 当前会话的群成员列表（@ 条用；私聊返回空数组）。 */
+function currentChatMembers() {
+  const contact = activeContact()
+  return contact?.kind === 'group' && Array.isArray(contact.members) ? contact.members : []
+}
+
+/**
+ * ChatView 依赖上下文（实现要点第 6 节）。
+ *
+ * 所有回调只改 state + 调 ChatView 的局部 setter，**不触发整页 render()**；
+ * 需要换页面的动作（点头像进资料页）才 render。
+ */
+function chatViewContext() {
+  return {
+    makeNode,
+    iconNode,
+    nodeKey,
+    compareMessages,
+    fmtSize,
+    fmtDuration,
+    buildRow: rowBuilders.buildMessageRow,
+    buildTypingRow: rowBuilders.buildTypingRow,
+    buildEmptyRow: rowBuilders.buildEmptyRow,
+    renderStickerPanel,
+    setStatus,
+    state,
+    getContact: activeContact,
+    getDisplay: chatDisplay,
+    getVoiceState: () => voiceSession.getState(),
+    onSend: () => { void submitDraft() },
+    onPickFile: () => getFilePicker().click(),
+    onPickImage: () => getImagePicker().click(),
+    // 录音键必须在点击的同步调用栈里进 getUserMedia：voice-session.toggle 第一段是同步的
+    onToggleVoice: () => { void voiceSession.toggle(activeContact()?.chatId ?? '') },
+    onToggleSticker: () => {
+      state.stickerPanel = !state.stickerPanel
+      if (chatView) chatView.setStickerPanel(state.stickerPanel)
+    },
+    onRemovePending: (index) => {
+      state.pending.splice(index, 1)
+      if (chatView) chatView.setPending(state.pending)
+    },
+    onMentionToggle: (id) => {
+      const index = state.pendingMentions.indexOf(id)
+      if (index >= 0) state.pendingMentions.splice(index, 1)
+      else state.pendingMentions.push(id)
+      if (chatView) chatView.setMentionBar(currentChatMembers(), state.pendingMentions)
+    },
+    onSendPendingVoice: () => { void sendPendingVoice() },
+    onDiscardPendingVoice: () => discardPendingVoice(),
+    onNeedOlder: () => loadOlderMessages(activeContact()),
+    onDraftInput: (value) => {
+      state.draft = value
+      const contact = activeContact()
+      if (contact) contact.draft = value
+    },
+  }
+}
+
+/** 销毁聊天页实例（切会话/退出登录/清空数据时用；普通换页只 detach）。 */
+function destroyChatView() {
+  if (!chatView) return
+  try {
+    chatView.destroy()
+  } catch (error) {
+    state.debug.lastError = `chatView.destroy: ${error?.message ?? error}`
+  }
+  chatView = null
+  chatWindowStartKey = ''
+}
+
+/**
+ * 离开聊天页：只 detach，保留实例和已挂载消息行（实现要点 8.1）。
+ * 录音中离开聊天页要显式 cancelAll()，否则麦克风留在后台继续录（实现要点 8.5）。
+ */
+function leaveChatView() {
+  if (!chatView) return
+  try {
+    chatView.detach()
+  } catch (error) {
+    state.debug.lastError = `chatView.detach: ${error?.message ?? error}`
+  }
+  try {
+    const voiceState = voiceSession.getState()
+    if (voiceState.recording || voiceState.busy) voiceSession.cancelAll()
+  } catch {
+    // 录音状态读失败不影响换页
+  }
+}
+
+/** 当前挂载的第一条消息行 key（trimProtected 的保护点 + 两级加载的游标）。 */
+function firstMountedMessageKey() {
+  if (!chatView || !chatView.list) return ''
+  for (let node = chatView.list.firstElementChild; node; node = node.nextElementSibling) {
+    if (node.dataset && node.dataset.key) return String(node.dataset.key)
+  }
+  return ''
+}
+
+/**
+ * 同步“聊天窗口起点 key”和诊断行数。
+ *
+ * 每轮 mount / append / insertSorted / prepend 之后调用：
+ *   · trimMessages 用它做 trimProtected，防止把刚加载出来的历史裁掉（P1-7）；
+ *   · loadOlderMessages 用它判断内存里窗口前还有没有更早的。
+ */
+function syncChatWindowState() {
+  chatWindowStartKey = state.view === 'chat' ? firstMountedMessageKey() : ''
+  if (chatView) state.debug.domRows = chatView.mountedCount()
+}
+
+/** 聊天行需要重建的标记：昵称/头像/显示开关在非聊天页改了，回到聊天页时要补刷。 */
+let chatRowsDirty = false
+
+/**
+ * 只记“聊天行待刷新”标记，不触发当前页 render。
+ * 适合资料页/设置页里“改完自己本来就要 render”的位置，避免多刷一次。
+ */
+function markChatRowsDirty() {
+  chatRowsDirty = true
+}
+
+/**
+ * 渲染聊天页：幂等 mount（实现要点 8.1）。
+ *
+ * 同一个 chatId 重复调用只 attach + 增量同步 + 刷新 chrome，绝不重建消息行；
+ * 只有首次进入/切会话才新建 ChatView。
+ */
+function renderChatView() {
+  const contact = activeContact()
+  if (!contact) {
+    // 联系人被删光：退回列表页（下一次 render 会走消息列表分支）
+    state.view = 'list'
+    return render()
+  }
+  const display = chatDisplay(contact)
+  if (!chatView || chatView.chatId !== contact.chatId) {
+    if (chatView) destroyChatView()
+    const startedAt = nowMs()
+    chatView = createChatView(chatViewContext())
+    state.debug.chatMounts += 1
+    chatView.mount(contact, contact.messages, { display })
+    el.view.replaceChildren()
+    chatView.attach(el.view)
+    state.debug.lastMountMs = Math.round((nowMs() - startedAt) * 10) / 10
+    // 新实例的行都是按最新资料建的，清掉待刷新标记
+    chatRowsDirty = false
+    syncChatWindowState()
+    return
+  }
+  // 同会话幂等：可能刚从资料页/设置页回来（节点被 replaceChildren 摘掉），先挂回去
+  if (chatView.root.parentNode !== el.view) {
+    el.view.replaceChildren()
+    chatView.attach(el.view)
+  }
+  chatView.mount(contact, contact.messages, { display })
+  // 昵称/头像/显示开关在其它页面改过：持久行不会自己更新，回到聊天页时补重建一次
+  if (chatRowsDirty) {
+    chatRowsDirty = false
+    chatView.refreshRows()
+  }
+  syncChatWindowState()
+}
+
+/**
+ * 昵称/头像/显示开关变化后刷新已挂载的持久行（实现要点 8.2 末行）。
+ *
+ * 持久 DOM 不会像旧 render 那样“顺带”重建，必须显式重建行节点，
+ * 否则气泡头像/昵称会一直显示旧值。不在聊天页时只记标记，回来时再重建。
+ */
+function refreshChatRows() {
+  chatRowsDirty = true
+  if (state.view !== 'chat' || !chatView) {
+    // 其它页面本来就要整页重建（沿用旧行为），顺便把标记留给聊天页
+    render()
+    return
+  }
+  chatRowsDirty = false
+  const contact = activeContact()
+  chatView.mount(contact, state.messages, { display: chatDisplay(contact) })
+  chatView.refreshRows()
+  syncChatWindowState()
+}
+
+/** 状态栏局部刷新：聊天页只改对应节点，其它页面整页 render（实现要点 8.2）。 */
+function applyStatusView() {
+  if (state.view === 'chat' && chatView) {
+    chatView.setStatus(state.status)
+    return
+  }
   render()
 }
 
-function renderChat() {
-  // 渲染前先记住视口：重建 DOM 会丢掉滚动位置。
-  // stick=true（原本就在底部）→ 跟到底；否则恢复到原位，别把正在翻历史的用户弹回去。
-  const previousList = el.view.querySelector('.chat-list')
-  const previousScroll = previousList ? previousList.scrollTop : 0
-  const stick = !previousList
-    || previousList.scrollHeight - previousList.scrollTop - previousList.clientHeight < 60
-
-  const wrapper = makeNode('div', { class: 'chat' })
-  const list = makeNode('div', { class: 'chat-list' })
-  // 滚到接近顶部时，向归档要更早的一页（有就加载，没有就什么也不发生）
-  list.addEventListener('scroll', () => {
-    if (list.scrollTop < 60) void loadOlderMessages(activeContact())
-  })
-  // 只画属于当前联系人的消息：缓存里可能残留别的对话（例如删掉 private 之前的扇出副本），
-  // 它们在时间轴上会插错位置，所以渲染层再拦一道。
-  const contact = activeContact()
-  const chatId = contact?.chatId ?? ''
-  const display = chatDisplay(contact)
-  const visible = state.messages.filter((item) => String(item.chatId ?? '') === chatId)
-  for (const message of visible) {
-    const sender = message.sender && typeof message.sender === 'object' ? message.sender : null
-    const senderId = String(sender?.id ?? '')
-    // 群聊里"谁说的"由 sender 决定；私聊沿用 role（user=我，agent=对方）
-    const mine = senderId
-      ? senderId === String(state.relayAccount ?? '')
-      : message.role === 'user'
-    const cls =
-      message.role === 'system' ? 'bubble system' : mine ? 'bubble me' : 'bubble them'
-    if (message.role === 'system') {
-      list.append(makeNode('div', { class: cls }, ...bubbleNodes(message, contact)))
-    } else {
-      const isGroup = contact?.kind === 'group'
-      // 群聊：非自己的气泡按发送者 chatId 找联系人头像；找不到再用群头像（别所有人都用群头像）
-      const senderContact = isGroup && !mine && senderId
-        ? state.contacts.find((item) => item.kind !== 'group' && String(item.chatId) === senderId)
-        : null
-      const who = mine
-        ? state.profile.myAvatar
-        : (isGroup ? senderContact?.avatar || '' : contact?.avatar || '')
-      const whoName = mine
-        ? state.profile.myName
-        : (isGroup
-            ? String(sender?.name ?? '') || senderContact?.name || ''
-            : contact?.name || 'agent') || 'agent'
-      const showName = isGroup && !mine && Boolean(sender?.name)
-      list.append(
-        makeNode('div', { class: `msg-row ${mine ? 'mine' : 'theirs'}${display.avatars ? '' : ' no-avatar'}` },
-          ...(display.avatars
-            ? [makeNode('div', {
-                class: 'avatar-hit',
-                onclick: () => {
-                  state.profileWho = mine ? 'me' : 'agent'
-                  navPush()
-                  state.view = 'profile'
-                  render()
-                },
-              }, avatarNode(who, whoName || 'A', 'bubble'))]
-            : []),
-          makeNode('div', { class: 'msg-body' },
-            ...(showName ? [makeNode('div', { class: 'msg-sender', text: whoName })] : []),
-            makeNode('div', { class: cls }, ...bubbleNodes(message, contact)))),
-      )
-    }
+/** 待发附件条局部刷新（实现要点 8.2）。 */
+function refreshChatPending() {
+  if (state.view === 'chat' && chatView) {
+    chatView.setPending(state.pending)
+    return
   }
-  // 群聊不显示「正在输入」：群里无法预期谁会回、谁先回，那个指示只是假象
-  const showTyping = state.typing && display.typing && contact?.kind !== 'group'
-  if (showTyping) {
-    list.append(
-      makeNode('div', { class: `msg-row theirs${display.avatars ? '' : ' no-avatar'}` },
-        ...(display.avatars
-          ? [makeNode('div', { class: 'avatar-hit' },
-              avatarNode(contact?.avatar || '', contact?.name || 'agent', 'bubble'))]
-          : []),
-        makeNode('div', { class: 'bubble them typing' },
-          makeNode('span', { class: 'dot' }),
-          makeNode('span', { class: 'dot' }),
-          makeNode('span', { class: 'dot' }))),
-    )
+  render()
+}
+
+/** 群聊 @ 条局部刷新（实现要点 8.2）。 */
+function refreshChatMentions() {
+  if (state.view === 'chat' && chatView) {
+    chatView.setMentionBar(currentChatMembers(), state.pendingMentions)
+    return
   }
-  if (visible.length === 0 && !showTyping) {
-    list.append(makeNode('div', { class: 'empty', text: '发一条试试' }))
+  render()
+}
+
+/** 表情面板开合局部刷新（实现要点 8.2）。 */
+function refreshChatSticker() {
+  if (state.view === 'chat' && chatView) {
+    chatView.setStickerPanel(state.stickerPanel)
+    return
   }
+  render()
+}
 
-  const input = makeNode('textarea', { rows: '1', placeholder: '发消息…' })
-  input.value = state.draft
-  input.addEventListener('input', () => {
-    state.draft = input.value
-    if (contact) contact.draft = input.value
-  })
-  input.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault()
-      void submitDraft()
-    }
-  })
-
-  const sendBtn = makeNode('button', { class: 'send' }, '发送')
-  sendBtn.addEventListener('click', () => void submitDraft())
-
-  const stickerBtn = makeNode('button', { class: 'attach' }, '🙂')
-  stickerBtn.title = '表情'
-  stickerBtn.addEventListener('click', () => {
-    state.stickerPanel = !state.stickerPanel
-    render()
-  })
-
-  const attachBtn = makeNode('button', { class: 'attach' }, '＋')
-  attachBtn.title = '发送文件'
-  attachBtn.addEventListener('click', () => getFilePicker().click())
-
-  const photoBtn = makeNode('button', { class: 'attach' }, '🖼')
-  photoBtn.title = '发送图片'
-  photoBtn.addEventListener('click', () => getImagePicker().click())
-
-  // 点击切换录音：点一下开始，再点一下结束；录好的进待发送区，试听后自己点发送。
-  //
-  // 状态存在模块级 voiceSession 里，**不能放在这个函数的闭包里**：
-  // onTick / setStatus 都会触发 render()，整页重建后闭包里的状态就没了，
-  // 于是第二次点会当成"重新开始"，计时也会因为每轮重建而乱闪。
-  const recording = voiceRecording()
-  const voiceBtn = makeNode(
-    'button',
-    { class: `attach voice-btn${recording ? ' recording' : ''}` },
-    recording ? '■' : '🎤',
-  )
-  voiceBtn.title = recording ? '点击结束录音' : '点击开始录音'
-  voiceBtn.addEventListener('click', () => { void toggleVoice() })
-  // 计时节点：由 onTick 直接改文本，不触发重绘
-  const voiceTick = recording ? makeNode('div', { class: 'chat-status' }) : null
-  voiceTickEl = voiceTick
-  if (voiceTick) updateVoiceTick()
-
-  // 待发送附件：可以逐个移除
-  const pendingBar = state.pending.length > 0
-    ? makeNode('div', { class: 'pending-bar' },
-        ...state.pending.map((attachment, index) =>
-          makeNode('div', { class: 'pending-chip' },
-            makeNode('span', { text: `${attachment.name}（${fmtSize(attachment.size)}）` }),
-            makeNode('button', {
-              class: 'pending-remove',
-              onclick: () => {
-                state.pending.splice(index, 1)
-                render()
-              },
-            }, '×'))))
-    : null
-
-  // 群聊：@ 谁 —— 点一下切换。协议收的是 mentions 数组，正文里的 @名字 只是显示
-  const groupMembers = contact?.kind === 'group' && Array.isArray(contact.members) ? contact.members : []
-  const mentionBar = groupMembers.length > 0
-    ? makeNode('div', { class: 'mention-bar' },
-        makeNode('span', { class: 'mention-hint', text: '@' }),
-        ...groupMembers.map((member) => {
-          const id = String(member.type === 'account' ? member.accountId ?? '' : member.chatId ?? '')
-          if (!id) return makeNode('span')
-          const isMe = member.type === 'account' && id === String(state.relayAccount ?? '')
-          const on = state.pendingMentions.includes(id)
-          const chip = makeNode('button', {
-            class: `mention-chip${on ? ' on' : ''}`,
-            type: 'button',
-          }, member.name || id)
-          if (isMe) chip.disabled = true
-          chip.addEventListener('click', () => {
-            if (isMe) return
-            const index = state.pendingMentions.indexOf(id)
-            if (index >= 0) state.pendingMentions.splice(index, 1)
-            else state.pendingMentions.push(id)
-            render()
-          })
-          return chip
-        }))
-    : null
-
-  // 待发送语音：录好了先给你听，点「发送」才真正发出去（不用怕松手就发错）
-  const pendingVoiceBar = state.pendingVoice
-    ? (() => {
-        const voice = state.pendingVoice
-        const seconds = Math.max(0.1, Math.round(voice.durationMs / 100) / 10)
-        const audio = makeNode('audio', { src: voice.url, preload: 'metadata' })
-        const playBtn = makeNode('button', { class: 'voice-draft-play', type: 'button', text: '▶' })
-        playBtn.addEventListener('click', async () => {
-          if (audio.paused) {
-            try {
-              await audio.play()
-              playBtn.textContent = '⏸'
-            } catch {
-              setStatus('试听失败（格式可能不受支持）')
-            }
-          } else {
-            audio.pause()
-            playBtn.textContent = '▶'
-          }
-        })
-        audio.addEventListener('ended', () => {
-          playBtn.textContent = '▶'
-          try { audio.currentTime = 0 } catch {}
-        })
-        return makeNode('div', { class: 'voice-draft' },
-          playBtn,
-          makeNode('span', { class: 'voice-draft-time', text: fmtDuration(seconds) }),
-          makeNode('button', {
-            class: 'btn primary voice-draft-send',
-            type: 'button',
-            onclick: async () => {
-              const current = state.pendingVoice
-              if (!current) return
-              state.pendingVoice = null
-              if (current.url) URL.revokeObjectURL(current.url)
-              render()
-              await sendVoice(current)
-            },
-          }, '发送'),
-          makeNode('button', {
-            class: 'btn voice-draft-remove',
-            type: 'button',
-            onclick: () => {
-              const current = state.pendingVoice
-              if (current?.url) URL.revokeObjectURL(current.url)
-              state.pendingVoice = null
-              render()
-            },
-          }, '×'),
-          audio,
-        )
-      })()
-    : null
-
-  wrapper.append(
-    list,
-    // 上传/失败提示显示在聊天页本身，否则用户看不到任何反馈。
-    // 注意：Node.append(null) 会插入字符串 "null"，所以用展开过滤而不是传 null。
-    ...(state.status ? [makeNode('div', { class: 'chat-status', text: state.status })] : []),
-    ...(voiceTick ? [voiceTick] : []),
-    ...(pendingBar ? [pendingBar] : []),
-    ...(mentionBar ? [mentionBar] : []),
-    ...(pendingVoiceBar ? [pendingVoiceBar] : []),
-    ...(state.stickerPanel ? [renderStickerPanel()] : []),
-    // 输入框独占一行；工具按钮放它下面一行，避免挤压输入区域
-    makeNode('div', { class: 'chat-input' }, input, sendBtn),
-    makeNode('div', { class: 'chat-toolbar' }, stickerBtn, attachBtn, photoBtn, voiceBtn),
-  )
-  el.view.append(wrapper)
-  // 滚到底：图片/头像加载完高度还会变，只滚一次会"停在半路"，
-  // 表现就是"新消息在下面但看不到"。
-  const scrollToBottom = () => {
-    const chatList = el.view.querySelector('.chat-list')
-    if (!chatList) return
-    chatList.scrollTop = stick ? chatList.scrollHeight : previousScroll
-  }
-  requestAnimationFrame(scrollToBottom)
-  setTimeout(scrollToBottom, 120)
-  for (const image of el.view.querySelectorAll('.chat-list img')) {
-    image.addEventListener('load', scrollToBottom, { once: true })
-  }
+/**
+ * 直接写 ChatView 的 textarea 值。
+ *
+ * ChatView.setDraft() 在输入框聚焦时会跳过（避免挂载时覆盖用户正在打的字），
+ * 但“发送成功清空 / 发送失败回填”必须无条件生效，所以这里直接改持久节点。
+ */
+function setChatInputValue(chatPage, text) {
+  const value = text === undefined || text === null ? '' : String(text)
+  const input = chatPage?.root?.querySelector?.('textarea')
+  if (input) input.value = value
+  if (chatPage && typeof chatPage.setDraft === 'function') chatPage.setDraft(value)
 }
 
 async function submitDraft() {
-  const text = state.draft.trim()
+  // 输入框当前值以 ChatView 为准（textarea 是持久节点，state.draft 只是镜像）
+  const chatPage = state.view === 'chat' && chatView ? chatView : null
+  const raw = chatPage ? chatPage.getDraftValue() : state.draft
+  const text = String(raw ?? '').trim()
   const attachments = state.pending.slice()
   if (!text && attachments.length === 0) return
   if (state.uploading) {
@@ -3254,16 +3696,33 @@ async function submitDraft() {
   }
   state.draft = ''
   state.pending = []
+  if (chatPage) {
+    // 强制清空（setDraft 在聚焦时会跳过，不能靠它）
+    setChatInputValue(chatPage, '')
+    chatPage.setPending([])
+  }
   try {
     await sendText(text, attachments)
     state.pendingMentions = []
     state.status = ''
+    if (chatPage) {
+      chatPage.setMentionBar(currentChatMembers(), state.pendingMentions)
+      chatPage.setStatus('')
+    } else {
+      render()
+    }
   } catch (error) {
     // 气泡里已经标红「发送失败」，底部不再重复提示；内容还回输入区
     state.pending = attachments
     state.draft = text
+    if (chatPage) {
+      // 失败回填必须生效（同样不能依赖 setDraft 的“聚焦不覆盖”）
+      setChatInputValue(chatPage, text)
+      chatPage.setPending(attachments)
+    } else {
+      render()
+    }
   }
-  render()
 }
 
 function renderContacts() {
@@ -3285,7 +3744,7 @@ function renderContacts() {
           class: 'row',
           onclick: () => {
             state.activeChatId = contact.chatId
-            state.messages = contact.messages
+            // state.messages 是只读访问器，跟着 activeChatId 走（P1-6）
             state.seq = Number(contact.seq) || 0
             state.profileWho = 'agent'
             navPush()
@@ -3592,6 +4051,7 @@ function renderProfile() {
               } else if (contact) {
                 contact.avatar = dataUrl
                 persistContacts()
+                markChatRowsDirty()
                 if (contact.kind !== 'group') void pushContactAvatar(contact.chatId, dataUrl)
               }
               setStatus('头像已更新')
@@ -3616,6 +4076,7 @@ function renderProfile() {
               contact.name = next
               persistContacts()
             }
+            markChatRowsDirty()
             setStatus('已保存')
           },
         }, '保存昵称'),
@@ -3635,6 +4096,7 @@ function renderProfile() {
                 if (contact) {
                   contact.avatar = ''
                   persistContacts()
+                  markChatRowsDirty()
                   if (contact.kind !== 'group') void pushContactAvatar(contact.chatId, '')
                 }
                 setStatus('已清除头像')
@@ -3644,8 +4106,12 @@ function renderProfile() {
         !isMe && state.contacts.length > 1 && contact
           ? makeNode('button', {
               class: 'btn danger',
-              onclick: () => {
-                if (!confirm(`删除联系人「${contact.name || contact.chatId}」？\n\n本机保存的聊天记录会一起删除。`)) return
+              onclick: async () => {
+                const ok = await confirmDanger({
+                  title: '删除联系人',
+                  message: `删除联系人「${contact.name || contact.chatId}」？\n\n本机保存的聊天记录会一起删除。`,
+                })
+                if (!ok) return
                 removeContact(contact.chatId)
               },
             }, '删除联系人')
@@ -4058,10 +4524,22 @@ function renderSettingsAccount() {
         makeNode('button', {
           class: 'btn',
           onclick: async () => {
-            if (!confirm('清空本机全部数据？中继上的账号不受影响。')) return
+            const ok = await confirmDanger({
+              title: '清空本机全部数据',
+              message:
+                '清空本机全部数据？\n\n' +
+                '将删除本机地址、凭证、联系人、消息、归档和文件库，回到第一次打开的状态。\n' +
+                '中继上的账号和数据不会被删。',
+              confirmText: '清空',
+            })
+            if (!ok) return
+            // 录音/待发语音/聊天页实例先释放，再清内存（实现要点 8.5）
+            try { voiceSession.cancelAll() } catch {}
+            clearAllPendingVoices()
+            destroyChatView()
             // 内存先清，避免 reload 前有任何异步把旧数据写回去
             state.contacts = []
-            state.messages = []
+            // state.messages 是只读访问器，contacts 清空后自然为空（P1-6）
             state.activeChatId = ''
             state.token = ''
             state.relayAccount = ''
@@ -4303,12 +4781,16 @@ function renderSettingsStorage() {
       makeNode('div', { class: 'actions' },
         makeNode('button', {
           class: 'btn danger',
-          onclick: () => {
-            const ok = confirm(
-              '清空本地文件库？\n\n将删除本机保存的所有文件副本。\n' +
-              '之后查看历史时，需要的文件会重新从服务端下载（离线则看不到）。\n' +
-              '资料、缓存、服务端的文件都不受影响。',
-            )
+          onclick: async () => {
+            const ok = await confirmDanger({
+              title: '清空文件库',
+              message:
+                '清空本地文件库？\n\n' +
+                '将删除本机保存的所有文件副本。\n' +
+                '之后查看历史时，需要的文件会重新从服务端下载（离线则看不到）。\n' +
+                '资料、缓存、服务端的文件都不受影响。',
+              confirmText: '清空',
+            })
             if (!ok) return
             void clearClientFiles()
               .then(() => {
@@ -4329,12 +4811,15 @@ function renderSettingsStorage() {
       makeNode('div', { class: 'actions' },
         makeNode('button', {
           class: 'btn',
-          onclick: () => {
+          onclick: async () => {
             const count = allMessagesCount()
-            const ok = confirm(
-              `清空私聊消息缓存？\n\n将删除本机保存的 ${count} 条聊天记录，删除后本机无法恢复。\n` +
-              '不会删除：服务端会话本身、资料、文件库。',
-            )
+            const ok = await confirmDanger({
+              title: '清空私聊消息',
+              message:
+                `清空私聊消息缓存？\n\n将删除本机保存的 ${count} 条聊天记录，删除后本机无法恢复。\n` +
+                '不会删除：服务端会话本身、资料、文件库。',
+              confirmText: '清空',
+            })
             if (!ok) return
             clearAllMessages()
             setStatus('私聊消息缓存已清空')
@@ -4342,17 +4827,20 @@ function renderSettingsStorage() {
         }, '清空私聊消息'),
         makeNode('button', {
           class: 'btn',
-          onclick: () => {
+          onclick: async () => {
             const groups = state.contacts.filter((item) => item.kind === 'group')
             if (groups.length === 0) {
               setStatus('还没有群聊')
               return
             }
             const count = groups.reduce((total, group) => total + (group.messages?.length ?? 0), 0)
-            const ok = confirm(
-              `清空群聊消息缓存？\n\n将删除本机保存的 ${groups.length} 个群、共 ${count} 条消息。\n` +
-              '不会删除：群成员、文件库、服务端漫游。',
-            )
+            const ok = await confirmDanger({
+              title: '清空群聊消息',
+              message:
+                `清空群聊消息缓存？\n\n将删除本机保存的 ${groups.length} 个群、共 ${count} 条消息。\n` +
+                '不会删除：群成员、文件库、服务端漫游。',
+              confirmText: '清空',
+            })
             if (!ok) return
             void Promise.all(groups.map((group) => clearChatMessages(group)))
               .then(() => {
@@ -4364,12 +4852,15 @@ function renderSettingsStorage() {
         }, '清空群聊消息'),
         makeNode('button', {
           class: 'btn',
-          onclick: () => {
+          onclick: async () => {
             const count = state.notes.length
-            const ok = confirm(
-              `清空动态缓存？\n\n将删除本机保存的 ${count} 条动态。\n` +
-              '动态只存在本机，删除后无法恢复。',
-            )
+            const ok = await confirmDanger({
+              title: '清空动态',
+              message:
+                `清空动态缓存？\n\n将删除本机保存的 ${count} 条动态。\n` +
+                '动态只存在本机，删除后无法恢复。',
+              confirmText: '清空',
+            })
             if (!ok) return
             state.notes = []
             persistNotes()
@@ -4381,6 +4872,386 @@ function renderSettingsStorage() {
     makeNode('div', { class: 'status', text: state.status }),
   )
   refreshFileUsage()
+}
+
+// ── 麦克风自检（设置 → 诊断）─────────────────────────────
+//
+// 现场问题：手机 Android WebView 里 getUserMedia 报 NotReadableError，而同一台手机的
+// Chrome 正常。WebView 没有 DevTools，只能让用户点一下，把「环境 / 权限 / 设备 / 三种
+// 约束各自的结果 / 电平」一次采集出来复制给开发者。所有 API 都逐项 try/catch：
+// 某个能力不存在就写 error，不能让面板本身抛异常或卡死（整体 8 秒超时）。
+const MIC_TEST_TIMEOUT_MS = 8000
+
+/** 复制文本：优先 Clipboard API，失败回退 execCommand（WebView 里 clipboard 常常不可用）。 */
+async function copyTextForUser(text) {
+  const value = String(text ?? '')
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      return true
+    }
+  } catch {
+    // Clipboard API 被拒绝/不可用：继续走 execCommand 回退
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = value
+    area.setAttribute('readonly', 'readonly')
+    area.style.position = 'fixed'
+    area.style.top = '-1000px'
+    area.style.opacity = '0'
+    document.body.append(area)
+    if (typeof area.select === 'function') area.select()
+    if (typeof area.setSelectionRange === 'function') area.setSelectionRange(0, value.length)
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+    area.remove()
+    return Boolean(ok)
+  } catch {
+    return false
+  }
+}
+
+/** 诊断对象的安全序列化：循环引用/老内核缺 API 时也不能抛。 */
+function micTestJson(value) {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/**
+ * 整体超时包装：自检里每个 await 都套这层，权限弹框/驱动卡死时最多等到 8 秒。
+ * 超时后抛错，调用方记录后跳过剩余尝试。
+ */
+function withMicTestTimeout(promise, ms, label) {
+  const wait = Math.max(1, Math.floor(Number(ms) || 1))
+  let timer = null
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} 超时（> ${wait}ms）`)), wait)
+  })
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
+/**
+ * 1 秒电平采样：AudioContext + AnalyserNode，返回 { peak, note }。
+ * peak 是 0~1 的绝对值峰值；上下文结束要 close()（老内核没有 close 就 suspend）。
+ */
+async function sampleMicLevel(stream, durationMs) {
+  const ContextCtor = typeof window !== 'undefined'
+    ? (window.AudioContext || window.webkitAudioContext)
+    : null
+  if (!ContextCtor) return { peak: null, note: 'AudioContext 不可用' }
+  let context = null
+  try {
+    context = new ContextCtor()
+    if (context.state === 'suspended' && typeof context.resume === 'function') {
+      try {
+        await context.resume()
+      } catch {
+        // 自动播放策略可能不允许 resume，采样可能全是 0，照实记录即可
+      }
+    }
+    const source = context.createMediaStreamSource(stream)
+    const analyser = context.createAnalyser()
+    analyser.fftSize = 2048
+    source.connect(analyser)
+    const floatData = typeof analyser.getFloatTimeDomainData === 'function'
+      ? new Float32Array(analyser.fftSize)
+      : null
+    const byteData = floatData ? null : new Uint8Array(analyser.fftSize)
+    let peak = 0
+    const until = Date.now() + Math.max(100, Number(durationMs) || 1000)
+    while (Date.now() < until) {
+      if (floatData) {
+        analyser.getFloatTimeDomainData(floatData)
+        for (let i = 0; i < floatData.length; i += 1) {
+          const abs = Math.abs(floatData[i])
+          if (abs > peak) peak = abs
+        }
+      } else if (byteData) {
+        analyser.getByteTimeDomainData(byteData)
+        for (let i = 0; i < byteData.length; i += 1) {
+          const abs = Math.abs((byteData[i] - 128) / 128)
+          if (abs > peak) peak = abs
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    return { peak: Math.min(1, peak), note: '' }
+  } catch (error) {
+    return { peak: null, note: `采样失败：${error?.name ?? ''} ${error?.message ?? error}` }
+  } finally {
+    try {
+      if (context) {
+        if (typeof context.close === 'function') await context.close()
+        else if (typeof context.suspend === 'function') await context.suspend()
+      }
+    } catch {
+      // 关不掉不影响结果
+    }
+  }
+}
+
+/**
+ * 跑一次麦克风自检，返回汇总文本。
+ *
+ * @param {(text: string) => void} [onProgress] 每追加一行回调一次（面板实时刷新）
+ * @returns {Promise<string>}
+ */
+async function runMicSelfTest(onProgress) {
+  const lines = []
+  const startedAt = Date.now()
+  const push = (text) => {
+    lines.push(String(text))
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(lines.join('\n'))
+      } catch {
+        // 面板刷新失败不影响自检
+      }
+    }
+  }
+  const elapsed = () => `${Date.now() - startedAt}ms`
+  const remaining = () => MIC_TEST_TIMEOUT_MS - (Date.now() - startedAt)
+  const section = (title) => push(`── ${title} ──`)
+  const pushError = (error) => {
+    push(`   error.name=${error?.name ?? '?'}`)
+    push(`   error.message=${error?.message ?? String(error)}`)
+  }
+
+  push('=== Pod 麦克风自检 ===')
+  push(`时间：${new Date().toString()}`)
+
+  section('环境')
+  try {
+    const navi = typeof navigator !== 'undefined' ? navigator : null
+    push(`UA：${navi?.userAgent ?? '(无 navigator)'}`)
+    let origin = ''
+    try {
+      origin = String(window?.location?.origin ?? location?.origin ?? '')
+    } catch {
+      origin = '(读取失败)'
+    }
+    push(`origin：${origin}`)
+    push(`window.isSecureContext：${typeof window?.isSecureContext === 'boolean' ? window.isSecureContext : 'undefined'}`)
+    const mediaDevices = navi?.mediaDevices ?? null
+    push(`navigator.mediaDevices：${mediaDevices ? '有' : '无'}`)
+    push(`getUserMedia：${mediaDevices && typeof mediaDevices.getUserMedia === 'function' ? '有' : '无'}`)
+  } catch (error) {
+    pushError(error)
+  }
+
+  const navi = typeof navigator !== 'undefined' ? navigator : null
+  const mediaDevices = navi?.mediaDevices ?? null
+
+  section('权限（permissions.query）')
+  try {
+    const permissions = navi?.permissions
+    if (!permissions || typeof permissions.query !== 'function') {
+      push('   unsupported（navigator.permissions.query 不存在）')
+    } else {
+      const status = await withMicTestTimeout(
+        permissions.query({ name: 'microphone' }),
+        remaining(),
+        'permissions.query(microphone)',
+      )
+      push(`   state=${status?.state ?? 'unknown'}`)
+    }
+  } catch (error) {
+    pushError(error)
+  }
+
+  section('音频输入设备（enumerateDevices）')
+  let audioInputCount = 0
+  try {
+    if (!mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') {
+      push('   unsupported（enumerateDevices 不存在）')
+    } else {
+      const devices = await withMicTestTimeout(mediaDevices.enumerateDevices(), remaining(), 'enumerateDevices')
+      const inputs = (Array.isArray(devices) ? devices : []).filter((device) => device?.kind === 'audioinput')
+      audioInputCount = inputs.length
+      push(`   audioinput 数量：${audioInputCount}`)
+      inputs.forEach((device, index) => {
+        const deviceId = String(device?.deviceId ?? '')
+        const label = String(device?.label ?? '')
+        push(`   [${index}] deviceId=${deviceId.slice(0, 8) || '(空)'} label=${label ? JSON.stringify(label) : '(空)'}`)
+      })
+    }
+  } catch (error) {
+    pushError(error)
+  }
+
+  // 三种约束依次试：先原样，再关掉处理，再指定默认设备。
+  // 每次都记录耗时/成功失败；成功记录 track.label/getSettings 并立刻 stop，避免占着麦克风。
+  const attempts = [
+    { label: '{audio:true}', constraints: { audio: true } },
+    {
+      label: '关闭回声消除/降噪/自动增益（echoCancellation/noiseSuppression/autoGainControl=false）',
+      constraints: { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } },
+    },
+    { label: "deviceId:'default'", constraints: { audio: { deviceId: 'default' } } },
+  ]
+  let sampled = false
+  for (const attempt of attempts) {
+    section(`尝试 ${attempt.label}`)
+    if (remaining() <= 0) {
+      push(`   跳过：整体 ${MIC_TEST_TIMEOUT_MS}ms 超时，已中止后续尝试`)
+      break
+    }
+    const attemptStartedAt = Date.now()
+    try {
+      if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
+        throw new Error('getUserMedia 不可用')
+      }
+      const stream = await withMicTestTimeout(
+        mediaDevices.getUserMedia(attempt.constraints),
+        remaining(),
+        `getUserMedia ${attempt.label}`,
+      )
+      const tracks = typeof stream?.getAudioTracks === 'function' ? stream.getAudioTracks() : []
+      push(`   结果：成功（${Date.now() - attemptStartedAt}ms），audio track ${tracks.length} 条`)
+      tracks.forEach((track, index) => {
+        push(
+          `   track[${index}] label=${JSON.stringify(String(track?.label ?? ''))}`
+            + ` readyState=${track?.readyState ?? ''}`
+            + ` enabled=${Boolean(track?.enabled)} muted=${Boolean(track?.muted)}`,
+        )
+        try {
+          const settings = typeof track?.getSettings === 'function' ? track.getSettings() : {}
+          push(`     settings=${micTestJson(settings)}`)
+        } catch (error) {
+          push(`     settings 读取失败：${error?.name ?? ''} ${error?.message ?? error}`)
+        }
+        try {
+          if (typeof track?.getCapabilities === 'function') {
+            push(`     capabilities=${micTestJson(track.getCapabilities())}`)
+          }
+        } catch {
+          // getCapabilities 不是所有内核都有，读不到就算了
+        }
+      })
+      // 成功打开后做一次 1 秒电平采样（只在第一次成功时做，避免 3 次尝试把总时长撑爆）
+      if (!sampled) {
+        const sampleMs = Math.min(1000, Math.max(200, remaining() - 150))
+        if (remaining() > 400) {
+          const level = await sampleMicLevel(stream, sampleMs)
+          sampled = true
+          push(
+            `   电平峰值（${Math.round(sampleMs)}ms 采样）：`
+              + (level.peak === null ? 'unavailable' : level.peak.toFixed(3))
+              + (level.note ? `（${level.note}）` : ''),
+          )
+        } else {
+          push('   电平采样：跳过（整体剩余时间不足）')
+        }
+      }
+      for (const track of tracks) {
+        try {
+          track.stop()
+        } catch {
+          // 停不掉不影响结果
+        }
+      }
+      push('   已停止这一轮的 audio track')
+    } catch (error) {
+      push(`   结果：失败（${Date.now() - attemptStartedAt}ms）`)
+      pushError(error)
+    }
+  }
+
+  push(`=== 自检结束（总耗时 ${elapsed()}）===`)
+  return lines.join('\n')
+}
+
+/**
+ * 麦克风自检面板（设置 → 诊断）。
+ *
+ * 结果存 state.debug.micTest（纯文本），所以设置页整页重建后仍能显示最近一次结果；
+ * 运行过程中直接改输出节点文本（不调用整页 render，避免输入/滚动被重置）。
+ */
+function renderMicTestPanel() {
+  const initialText = state.debug?.micTest || '（还没运行。点「开始自检」后把结果复制给开发者。）'
+  const output = makeNode('pre', {
+    class: 'mic-test-output',
+    style: 'max-height:280px;overflow:auto;margin:8px 0;padding:8px;border-radius:6px;'
+      + 'background:rgba(0,0,0,0.05);font:12px/1.45 ui-monospace,Consolas,monospace;'
+      + 'white-space:pre-wrap;word-break:break-all;',
+  }, initialText)
+  const runBtn = makeNode('button', { class: 'btn primary', type: 'button' }, state.debug?.micTest ? '重新自检' : '开始自检')
+  const copyBtn = makeNode('button', { class: 'btn', type: 'button' }, '复制结果')
+  let running = false
+
+  const setOutput = (text) => {
+    const value = String(text ?? '')
+    state.debug.micTest = value
+    // 页面可能已被重建：节点脱离文档时只更新 state，下次渲染自然显示
+    if (output.isConnected !== false) output.textContent = value
+  }
+
+  runBtn.addEventListener('click', async () => {
+    if (running) return
+    running = true
+    runBtn.disabled = true
+    runBtn.textContent = '检测中…'
+    try {
+      const text = await runMicSelfTest(setOutput)
+      setOutput(text)
+      state.debug.micTestAt = Date.now()
+    } catch (error) {
+      setOutput(`${state.debug?.micTest || ''}\n自检异常：${error?.name ?? ''} ${error?.message ?? error}`.trim())
+      state.debug.micTestAt = Date.now()
+    } finally {
+      running = false
+      runBtn.disabled = false
+      runBtn.textContent = '重新自检'
+    }
+  })
+
+  copyBtn.addEventListener('click', () => {
+    const text = state.debug?.micTest || ''
+    if (!text) {
+      setStatus('先运行一次麦克风自检')
+      return
+    }
+    void copyTextForUser(text).then((ok) => {
+      if (ok) {
+        setStatus('自检结果已复制')
+        return
+      }
+      // 复制失败兜底：选中输出区文本，让用户自己长按复制
+      try {
+        if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+          const range = document.createRange()
+          range.selectNodeContents(output)
+          const selection = window.getSelection()
+          selection.removeAllRanges()
+          selection.addRange(range)
+        }
+      } catch {
+        // 选中失败也不影响用户手动长按
+      }
+      setStatus('复制失败，请长按选中文本手动复制')
+    })
+  })
+
+  const lastRun = Number(state.debug?.micTestAt) > 0 ? new Date(state.debug.micTestAt).toLocaleString() : ''
+  return makeNode(
+    'div',
+    { class: 'section' },
+    makeNode('div', { class: 'label' }, '麦克风自检'),
+    makeNode(
+      'div',
+      { class: 'hint' },
+      '排查手机端录音失败（getUserMedia 报 NotReadableError 等）：点「开始自检」采集环境、权限、'
+        + '设备列表和三种约束的结果，再「复制结果」发给开发者。',
+    ),
+    makeNode('div', { class: 'hint' }, lastRun ? `最近一次：${lastRun}` : '还没有运行记录'),
+    makeNode('div', { class: 'actions' }, runBtn, copyBtn),
+    output,
+  )
 }
 
 function renderSettingsAbout() {
@@ -4419,11 +5290,17 @@ function renderSettingsAbout() {
       makeNode('div', { class: 'hint' },
         `连接：${state.conn} · 服务端已登记：${Array.isArray(state.serverChats) ? state.serverChats.join(', ') : '（未知）'}`),
       makeNode('div', { class: 'hint' }, `联系人 ${state.contacts.length} 个 · 本地消息 ${totalMessages} 条，重复 seq ${dupCount} 条`),
+      // 清理：加载缓存时清理掉的历史重复消息条数（0 表示本次启动没清到）
+      makeNode('div', { class: 'hint' }, `清理重复消息 ${Number(state.debug?.dedupeRemoved) || 0} 条（本次启动加载缓存时）`),
       makeNode('div', { class: 'hint' },
         state.debug
           ? `SSE 帧 ${state.debug.frames}（消息 ${state.debug.msgs} / 应用 ${state.debug.applied} / 过滤 ${state.debug.filtered}）`
             + `，最后到达 ${state.debug.lastFrameAt ? Math.round((Date.now() - state.debug.lastFrameAt) / 1000) + ' 秒前' : '—'}`
           : '（这个页面版本没有计数器，请强制刷新）'),
+      // P0 度量：改造前后对比 render 次数、聊天页挂载次数/耗时/行数
+      makeNode('div', { class: 'hint' },
+        `渲染 ${state.debug.renders} 次 · 聊天页挂载 ${state.debug.chatMounts} 次`
+        + `（上次 ${state.debug.lastMountMs} ms，DOM ${state.debug.domRows} 行）`),
       state.debug?.lastError
         ? makeNode('div', { class: 'hint' }, `最后一次错误：${state.debug.lastError}`)
         : null,
@@ -4431,6 +5308,8 @@ function renderSettingsAbout() {
         [...bySource.entries()].map(([key, count]) => `${key} ${count}`).join(' · ') || '（无）'),
       makeNode('div', { class: 'hint' }, recent.join(' / ') || '（无）'),
     ),
+    // 麦克风自检：现场排查 getUserMedia 失败，结果存 state.debug.micTest，重建后仍显示
+    renderMicTestPanel(),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '关于'),
       makeNode('div', { class: 'hint' }, 'Pod App · 网页版/桌面版'),
@@ -4523,6 +5402,13 @@ el.avatar.addEventListener('click', () => {
   state.profileWho = state.view === 'chat' ? 'agent' : 'me'
   state.view = 'profile'
   render()
+})
+
+// 落盘兜底（P2）：防抖最多攒 400ms，页面隐藏/关闭前必须立刻写，
+// 否则移动端切后台被系统杀掉会丢掉最后一两条消息。
+window.addEventListener('pagehide', () => flushPersist())
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushPersist()
 })
 
 applyChatBackground()

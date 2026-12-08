@@ -2,6 +2,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 语音消息：WebView 里的 getUserMedia 需要宿主声明并放行麦克风 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!--
+      WebView 音频采集的隐藏前提：Chromium 只有同时拿到 RECORD_AUDIO 和
+      MODIFY_AUDIO_SETTINGS 才能选中音频输入设备。缺后者时 permission 都通，
+      但 getUserMedia 直接报 NotReadableError（"Could not start audio source"，
+      日志里有 "Unable to select communication device"）——Chrome 同机正常，
+      只有 WebView 里面失败，就是这条。见：
+      https://github.com/NativePHP/mobile-air/issues/144
+    -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- 没有麦克风的设备也能装，只是语音按钮不可用 -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- Android 13+ 的通知权限；拒绝也不影响主流程 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 

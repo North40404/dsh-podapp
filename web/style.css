@@ -969,6 +969,26 @@ button.btn:disabled {
 .chat-toolbar .attach {
   width: 40px;
   height: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: #4b5563;
+  cursor: pointer;
+}
+
+.chat-toolbar .attach:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.chat-toolbar .attach svg {
+  width: 22px;
+  height: 22px;
+  display: block;
 }
 
 /* 表情面板顶部提示：常驻一行小字 */
@@ -1208,4 +1228,172 @@ body.viewer-open { overflow: hidden; }
 }
 .bubble-state.failed {
   color: var(--danger);
+}
+
+/* ── 高危操作 6 位数字确认 ───────────────────────────── */
+.danger-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.48);
+}
+
+.danger-card {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.28);
+}
+
+.danger-title {
+  font-size: var(--fs-16);
+  font-weight: 700;
+  color: #111827;
+}
+
+.danger-message {
+  font-size: var(--fs-13);
+  line-height: 1.6;
+  color: #4b5563;
+  white-space: pre-wrap;
+}
+
+.danger-code {
+  padding: 10px;
+  border: 1px dashed #fca5a5;
+  border-radius: 10px;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: 6px;
+  text-align: center;
+  user-select: none;
+}
+
+.danger-hint {
+  font-size: var(--fs-12);
+  color: #6b7280;
+}
+
+.danger-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #fff;
+  color: #111827;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 18px;
+  letter-spacing: 4px;
+  text-align: center;
+}
+
+.danger-input:focus {
+  outline: none;
+  border-color: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.12);
+}
+
+.danger-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.danger-actions .btn.danger:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+/* ── ChatView 持久 DOM───────────────────────────────────────── */
+/* prepend 用“高度差”手工补偿 scrollTop，必须关掉浏览器自带的滚动锚定，
+   否则两套补偿叠加，上滑加载时会出现一次视口跳动。 */
+.chat-list {
+  overflow-anchor: none;
+}
+
+/* 录音计时行：与 .chat-status 同风格，但必须是独立节点、独立 class——
+   状态提示和计时互不覆盖；计时只改 textContent，不触发任何列表变更。 */
+.chat-voice-tick {
+  flex: none;
+  padding: 6px 12px;
+  font-size: var(--fs-12);
+  color: #b45309;
+  background: #fffbeb;
+  border-top: 1px solid #fde68a;
+}
+
+/* 录音收尾（busy）时按钮禁用，给一个弱的视觉反馈 */
+.chat-toolbar .attach:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ── 聊天页「回到最新消息」浮动按钮──────────────────────────── */
+/* 消息区外面包一层 .chat-body：撑满 .chat 剩余高度、给按钮当定位参照；
+   输入区/工具栏仍是 .chat 的直接子节点，不随消息区滚动。 */
+.chat-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+/* flex 列里的滚动容器：显式允许收缩，别按内容高度把 chat-body 撑爆 */
+.chat-body > .chat-list {
+  min-height: 0;
+}
+
+/* 默认隐藏（加 .visible 才显示）：38px 圆形、白底细边轻阴影；
+   箭头 SVG 用 currentColor，颜色跟随按钮文字色（hover 时变深）。 */
+.chat-scroll-bottom {
+  display: none;
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  width: 38px;
+  height: 38px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--panel);
+  color: #4b5563;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+  z-index: 2;
+}
+
+.chat-scroll-bottom.visible {
+  display: flex;
+}
+
+.chat-scroll-bottom:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.chat-scroll-bottom svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+/* 没有 DOM/无 createElementNS 的极端环境用文本箭头兜底 */
+.chat-scroll-bottom-glyph {
+  font-size: var(--fs-18);
+  line-height: 1;
 }

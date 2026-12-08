@@ -74,12 +74,43 @@ function describeStartError(error) {
       return '没有找到麦克风设备'
     case 'NotReadableError':
     case 'TrackStartError':
-      return '麦克风被其他程序占用'
+      return '麦克风被其他程序占用，请关闭通话/录音/语音助手后重试'
     default: {
       const detail = error && error.message ? error.message : String(error)
       return `无法打开麦克风：${detail}`
     }
   }
+}
+
+/**
+ * 打开麦克风。部分机型/WebView 在默认音频处理参数下会报 NotReadableError，
+ * 换成关闭回声消除/降噪/自动增益的约束再试一次；仍失败才把原因抛给用户。
+ */
+async function openAudioStream(mediaDevices) {
+  const attempts = [
+    { audio: true },
+    {
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    },
+  ]
+  let lastError = null
+  for (const constraints of attempts) {
+    try {
+      return await mediaDevices.getUserMedia(constraints)
+    } catch (error) {
+      lastError = error
+      const retryable =
+        error &&
+        ['NotReadableError', 'TrackStartError', 'AbortError'].includes(error.name)
+      if (!retryable) break
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+  throw makeError(describeStartError(lastError), lastError)
 }
 
 /** 释放麦克风。stop()/cancel() 都必须走这里，否则浏览器会一直亮着录音图标。 */
@@ -119,9 +150,10 @@ export function isVoiceSupported() {
 /**
  * 开始录音。
  *
- * @param {{ maxMs?: number, onTick?: (elapsedMs: number) => void }} [options]
- *   maxMs  最长录制时间（毫秒），自动封顶 MAX_DURATION_MS；非法值回落到 60000。
- *   onTick 录音期间约每 100ms 回调一次已录时长；stop()/cancel() 之后不再回调。
+ * @param {{ maxMs?: number, onTick?: (elapsedMs: number) => void, onAutoStop?: () => void }} [options]
+ *   maxMs      最长录制时间（毫秒），自动封顶 MAX_DURATION_MS；非法值回落到 60000。
+ *   onTick     录音期间约每 100ms 回调一次已录时长；stop()/cancel() 之后不再回调。
+ *   onAutoStop 到 maxMs 上限自动停时调用一次，且在 stop() 之前；手动停不会触发。
  * @returns {Promise<{
  *   stop: () => Promise<{ blob: Blob, mime: string, durationMs: number } | null>,
  *   cancel: () => void,
@@ -132,7 +164,7 @@ export function isVoiceSupported() {
  *   之后调 stop() 仍能拿到那段录音。
  * @throws {Error} 环境不支持、没有权限、没有设备、被占用等情况，消息可直接给用户看。
  */
-export async function startRecording({ maxMs = MAX_DURATION_MS, onTick } = {}) {
+export async function startRecording({ maxMs = MAX_DURATION_MS, onTick, onAutoStop } = {}) {
   const Recorder = getMediaRecorder()
   const mediaDevices = getMediaDevices()
   const mime = negotiateMimeType()
@@ -140,12 +172,7 @@ export async function startRecording({ maxMs = MAX_DURATION_MS, onTick } = {}) {
     throw makeError('当前环境不支持录音（缺少 MediaRecorder / getUserMedia 或音频格式）')
   }
 
-  let stream
-  try {
-    stream = await mediaDevices.getUserMedia({ audio: true })
-  } catch (error) {
-    throw makeError(describeStartError(error), error)
-  }
+  const stream = await openAudioStream(mediaDevices)
 
   const startedAt = Date.now()
   const limitMs = normalizeMaxMs(maxMs)
@@ -168,6 +195,8 @@ export async function startRecording({ maxMs = MAX_DURATION_MS, onTick } = {}) {
   let finalResult = null
   let tickTimer = null
   let autoStopTimer = null
+  /** 到上限只播报一次；手动停/取消后即使回调已排队也不能再报 */
+  let autoStopNotified = false
   const trackedTracks = []
 
   function stopTimers() {
@@ -302,6 +331,26 @@ export async function startRecording({ maxMs = MAX_DURATION_MS, onTick } = {}) {
     if (resolveStop) resolveStop(null)
   }
 
+  /**
+   * 到 maxMs 上限：先通知 UI（只一次），再走正常 stop()。
+   * 手动 stop()/cancel() 会清掉定时器；即使这个回调已经被排进任务队列，
+   * 下面的 state 检查也会拦住，避免“手动停了还报自动停”。
+   */
+  function fireAutoStop() {
+    autoStopTimer = null
+    if (settled || stopPromise || phase !== 'recording') return
+    if (autoStopNotified) return
+    autoStopNotified = true
+    if (typeof onAutoStop === 'function') {
+      try {
+        onAutoStop()
+      } catch {
+        // UI 回调里的异常不能影响收尾
+      }
+    }
+    stop()
+  }
+
   try {
     recorder.start()
   } catch (error) {
@@ -330,7 +379,7 @@ export async function startRecording({ maxMs = MAX_DURATION_MS, onTick } = {}) {
     unref(tickTimer)
   }
 
-  autoStopTimer = setTimeout(() => stop(), limitMs)
+  autoStopTimer = setTimeout(fireAutoStop, limitMs)
   unref(autoStopTimer)
 
   return {

@@ -138,22 +138,25 @@ window.PodShell（安卓） → /local/*（桌面壳） → IndexedDB（网页�
 
 ## 应用图标
 
-与桌面端同一设计（蓝底白圈），由 make-icons.mjs 生成 5 个密度：
+图源是仓库根目录的 `icon-source.jpg`（鲸鱼娘趴在 `pod` 字母上，浅蓝背景；
+用户 AI 出图后裁切去水印的版本）。由根目录 `make-icons.py` 生成：
 
-| 目录 | 尺寸 |
-|---|---|
-| mipmap-mdpi | 48px |
-| mipmap-hdpi | 72px |
-| mipmap-xhdpi | 96px |
-| mipmap-xxhdpi | 144px |
-| mipmap-xxxhdpi | 192px |
+| 资源 | 用途 | 尺寸 |
+|---|---|---|
+| `mipmap-*/ic_launcher.png` | 传统图标 / Android 8 以下回退 | 48 / 72 / 96 / 144 / 192px |
+| `mipmap-*/ic_launcher_foreground.png` | 自适应图标前景（整幅插画铺满） | 108 / 162 / 216 / 324 / 432px |
+| `mipmap-anydpi-v26/ic_launcher.xml` | 自适应图标（Android 8+） | — |
+| `drawable/ic_launcher_background.xml` | 自适应图标背景（图源边缘色） | — |
+| `drawable/ic_stat_pod.xml` | 通知栏小图标（白色剪影） | 24dp |
+| `../web/icon.png` | 网页 favicon / 添加到主屏 | 180px |
+| `../shell-windows/icon.png` | Windows 托盘（裁头部） | 32px |
 
 ```powershell
-node make-icons.mjs    # 重新生成
+python make-icons.py    # 需要 Pillow；在仓库根目录执行
 ```
 
-AndroidManifest 里 `android:icon` 与 `android:roundIcon` 都指向 `@mipmap/ic_launcher`。
-通知的小图标也用它。
+AndroidManifest 里 `android:icon` 与 `android:roundIcon` 都指向 `@mipmap/ic_launcher`
+（Android 8+ 自动使用自适应图标）。通知小图标用 `@drawable/ic_stat_pod`。
 
 ## 文件库在安卓上放哪（重要）
 

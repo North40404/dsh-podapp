@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -44,6 +45,8 @@ class MainActivity : AppCompatActivity() {
     private var pendingOpenChat = false
     /** 通知点进来时要打开哪个对话（空 = 上次停留的） */
     private var pendingOpenChatId = ""
+    /** WebView 发起的麦克风请求：等系统运行时权限结果回来后再 grant/deny */
+    private var pendingAudioRequest: PermissionRequest? = null
 
     /**
      * 按网页的 accept 构造选择器。
@@ -108,6 +111,31 @@ class MainActivity : AppCompatActivity() {
                     fileCallback = null
                     false
                 }
+            }
+
+            /**
+             * getUserMedia 的宿主侧授权。
+             *
+             * WebView 默认把 PermissionRequest 交给宿主：不实现这个回调，
+             * 网页里的录音永远拿到 NotAllowedError。这里只放行麦克风；
+             * 摄像头等其它资源一律拒绝（App 不需要）。
+             */
+            override fun onPermissionRequest(request: PermissionRequest) {
+                if (!request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                    request.deny()
+                    return
+                }
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+                    return
+                }
+                // 还没授权：挂起这次请求，等 onRequestPermissionsResult 再给它答复。
+                // 同一时刻只保留最新一次，旧请求直接拒绝，避免回调串台。
+                pendingAudioRequest?.deny()
+                pendingAudioRequest = request
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
             }
         }
         webView.webViewClient = object : WebViewClient() {
@@ -175,6 +203,25 @@ class MainActivity : AppCompatActivity() {
             else -> null
         }
         callback.onReceiveValue(result)
+    }
+
+    /** 麦克风运行时权限结果：授权了就答复挂起的 WebView 请求，否则明确拒绝。 */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_AUDIO) return
+        val request = pendingAudioRequest ?: return
+        pendingAudioRequest = null
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+        } else {
+            request.deny()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -269,7 +316,7 @@ class MainActivity : AppCompatActivity() {
             }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_pod)
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)
@@ -297,6 +344,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val CHANNEL_ID = "pod"
         private const val REQUEST_PICK = 1001
+        private const val REQUEST_AUDIO = 1002
         private const val EXTRA_OPEN_CHAT = "open_chat"
         private const val EXTRA_CHAT_ID = "chat_id"
     }

@@ -11,10 +11,16 @@
 //
 // 约束：
 //   · 不 import app.js（避免循环依赖），也不 import 任何业务模块；
+//     模块依赖只有纯函数渲染器 web/markdown.mjs 与水合入口 web/md-hydrate.mjs
+//     （后者只在真实浏览器里懒加载 web/vendor 下的 KaTeX/Prism，不碰 app.js 状态）；
 //   · 不缓存节点、不订阅全局状态：每次调用返回新节点；
 //   · 除文件下载临时 <a>（与平移前一致）外不查询 document；
-//   · DOM 输出与平移前逐节点一致：class / 层级 / 文案 / 事件行为都不变。
+//   · 文本/头像/语音等 DOM 输出与平移前一致；P3 起文件卡片改为
+//     `div.attach-file`（可读附件点击预览 + 右侧独立下载按钮），见 attachmentNodes()。
 // 实现要点：docs/聊天页增量渲染实现要点.md 第 5 节。
+
+import { hydrateRichContent } from './md-hydrate.mjs'
+import { SUMMARY_LIMIT, exceedsLimit, renderMarkdown, sliceChars } from './markdown.mjs'
 
 /**
  * 创建消息行构建器。
@@ -36,6 +42,13 @@
  * deps 可选：
  *   isMine(message, relayAccount)         自己发消息判定；不传时用与 renderChat 原逻辑完全一致的兜底。
  *                                         可传已绑定的 (message) => isMine(message, state.relayAccount)。
+ *   mdLimit                               气泡内渲染 / 截断的字符上限（code point，默认 SUMMARY_LIMIT=200）。
+ *   mdEnabled                             是否把 agent 消息渲染成 Markdown；不传等价旧行为（纯文本）。
+ *   onOpenReader(message)                 「查看详情」回调；不传时不做截断、不出按钮（旧行为）。
+ *   onPreviewFile(attachment)             可读附件（.md/.markdown/.txt）卡片主体点击时的预览回调；
+ *                                         不传时卡片主体仍走下载（与旧版一致）。
+ *   onRequestDownload(attachment, run)    不可预览文件被点主体时的「是否下载」确认回调；
+ *                                         不传时直接下载（旧行为）。
  *
  * 注意：实现要点第 5 节 deps 列表里的 fmtTime 本模块并不使用——现有消息行 DOM 没有时间标签。
  *
@@ -64,6 +77,15 @@ export function createRowBuilders(deps = {}) {
     onAvatarClick,
     isMine,
   } = deps
+
+  // 可选：Markdown 渲染 / 截断。不传时保持旧行为（纯文本、不截断、不出按钮）。
+  const mdLimit = Number(deps.mdLimit) > 0 ? Math.floor(Number(deps.mdLimit)) : SUMMARY_LIMIT
+  const mdEnabled = deps.mdEnabled === true
+  const onOpenReader = typeof deps.onOpenReader === 'function' ? deps.onOpenReader : null
+  // 可选：可读附件（md/txt）点击预览；不传时卡片主体仍走下载（向后兼容）。
+  const onPreviewFile = typeof deps.onPreviewFile === 'function' ? deps.onPreviewFile : null
+  // 可选：不可预览文件点击主体时先弹「是否下载」；不传时直接下载（向后兼容）。
+  const onRequestDownload = typeof deps.onRequestDownload === 'function' ? deps.onRequestDownload : null
 
   // ── 判定小工具（只读状态，不碰 DOM）────────────────────────────
 
@@ -183,6 +205,54 @@ export function createRowBuilders(deps = {}) {
 
   // ── 附件 ───────────────────────────────────────────────────────
 
+  /** 可在应用内预览的附件：md / markdown / txt（按后缀或 mime 判定，mime 去掉 charset 参数）。 */
+  function isReadableAttachment(attachment) {
+    const name = String(attachment?.name ?? '').toLowerCase()
+    if (/\.(md|markdown|txt)$/.test(name)) return true
+    const mime = String(attachment?.mime ?? '').split(';')[0].trim().toLowerCase()
+    return mime === 'text/markdown' || mime === 'text/plain'
+  }
+
+  /**
+   * 创建 SVG 元素：必须走 createElementNS。
+   *
+   * document.createElement('svg') 得到的是 HTMLUnknownElement，子节点 path 不会渲染——
+   * 表现为"按钮在、但图标看不见"（0.8.0 测试反馈的问题）。fake DOM（单测）没有
+   * createElementNS 时退回 makeNode，测试只断言结构即可。
+   */
+  function svgNode(tag, attrs = {}, ...children) {
+    if (typeof document !== 'undefined' && typeof document.createElementNS === 'function') {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', tag)
+      for (const [key, value] of Object.entries(attrs)) {
+        if (value === undefined || value === null) continue
+        node.setAttribute(key, value)
+      }
+      for (const child of children) {
+        if (child) node.append(child)
+      }
+      return node
+    }
+    return makeNode(tag, attrs, ...children)
+  }
+
+  /** 下载图标：下竖箭头 + 底部横杠，与工具栏图标同风格（stroke=currentColor）。 */
+  function downloadIcon() {
+    return svgNode('svg', {
+      viewBox: '0 0 24 24',
+      width: '18',
+      height: '18',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+      svgNode('path', { d: 'M12 4v11' }),
+      svgNode('path', { d: 'm7.5 11.5 4.5 4.5 4.5-4.5' }),
+      svgNode('path', { d: 'M5 20h14' }))
+  }
+
   /** 把一条消息里的附件渲染成节点：图片内联（含 GIF，浏览器原生播放），其它是文件卡片。 */
   function attachmentNodes(attachments, persist = true) {
     const list = Array.isArray(attachments) ? attachments : []
@@ -209,38 +279,113 @@ export function createRowBuilders(deps = {}) {
         })
         return holder
       }
-      const card = makeNode('a', { class: 'attach-file', href: url, target: '_blank', rel: 'noreferrer', download: attachment.name ?? '' },
-        makeNode('div', { class: 'attach-icon', text: '📄' }),
-        makeNode('div', { class: 'attach-main' },
-          makeNode('div', { class: 'attach-name', text: attachment.name ?? '文件' }),
-          makeNode('div', { class: 'attach-size', text: fmtSize(attachment.size) })))
-      // 点击时先尝试存进本地文件库；存好后再交给浏览器下载，这样离线也有副本
-      card.addEventListener('click', (event) => {
-        if (card.dataset.saved === '1') return
-        event.preventDefault()
+      const readable = isReadableAttachment(attachment)
+      // 文件卡片：左侧图标 + 名字/大小 + 右侧独立下载按钮。
+      // 用 div 而不是 <a>：整卡是一个带行为的容器（可读→预览、不可读→下载），下载是独立动作，
+      // 而且 WebView 里 <a href> 是一次页面导航（历史多一页、返回键会重载 SPA）。
+      let saved = false
+
+      /** 下载流程（与旧版一致）：先尝试存本地文件库，再交给系统下载器/浏览器下载。 */
+      function startDownload() {
+        if (saved) return
+        saved = true
         // 安卓 WebView 不处理下载：必须交给壳层的系统下载管理器，
         // 否则点 apk/zip 这类"无法显示"的类型毫无反应（txt 只是被 WebView 内联打开，看着像正常）。
         const native = nativeFs()
         if (native?.downloadFile) {
           native.downloadFile(url, attachment.name ?? 'file', attachment.mime ?? '')
-          card.dataset.saved = '1'
           setStatus(`已开始下载：${attachment.name ?? 'file'}（在系统下载里查看）`)
           return
         }
         void (async () => {
           const localUrl = await resolveFileUrl(attachment.id, attachment, { auto: false })
-          card.dataset.saved = '1'
           const link = makeNode('a', { href: localUrl || url, download: attachment.name ?? 'file' })
           document.body.append(link)
           link.click()
           link.remove()
         })()
+      }
+
+      const downloadBtn = makeNode('button', {
+        class: 'attach-download',
+        type: 'button',
+        title: '下载',
+        'aria-label': '下载',
+      }, downloadIcon())
+      downloadBtn.addEventListener('click', (event) => {
+        // 下载与预览是两个独立动作：阻止冒泡，避免顺带触发卡片主体的预览
+        if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+        if (event && typeof event.preventDefault === 'function') event.preventDefault()
+        startDownload()
+      })
+
+      const card = makeNode('div', { class: readable ? 'attach-file readable' : 'attach-file' },
+        makeNode('div', { class: 'attach-icon', text: '📄' }),
+        makeNode('div', { class: 'attach-main' },
+          makeNode('div', { class: 'attach-name', text: attachment.name ?? '文件' }),
+          makeNode('div', { class: 'attach-size', text: fmtSize(attachment.size) })),
+        downloadBtn)
+      card.addEventListener('click', (event) => {
+        if (event && event.target === downloadBtn) return
+        if (event && typeof event.preventDefault === 'function') event.preventDefault()
+        // 统一交互：下载只走右侧按钮；卡片主体 = 预览。
+        // 可预览 → 阅读器；不可预览 → 交给 app 弹「是否下载」提示；
+        // 没有对应回调（旧版/其它调用方）时保持旧行为：点击即下载。
+        if (readable && onPreviewFile) {
+          onPreviewFile(attachment)
+          return
+        }
+        if (!readable && onRequestDownload) {
+          onRequestDownload(attachment, startDownload)
+          return
+        }
+        startDownload()
       })
       return card
     })
   }
 
   // ── 气泡内容 ───────────────────────────────────────────────────
+
+  /**
+   * 正文节点：短 agent 消息渲染 Markdown；超限消息截断 + 「查看详情」；其余保持纯文本。
+   *
+   * 渲染失败逐条回退 textContent —— 不能让一条消息的解析异常拖垮整个列表。
+   * 用户 / system 消息不渲染 Markdown；system 不做截断（本身很短）。
+   */
+  function textNodes(message, text) {
+    const nodes = []
+    // 超限：截断 + 查看详情（用户消息也截断，只为防布局放大；system 除外）
+    if (message.role !== 'system' && onOpenReader !== null && exceedsLimit(text, mdLimit)) {
+      nodes.push(makeNode('div', {
+        class: 'bubble-text preview',
+        text: `${sliceChars(text, mdLimit)}…`,
+      }))
+      nodes.push(makeNode('button', {
+        class: 'bubble-more',
+        type: 'button',
+        text: '查看详情',
+        onclick: () => onOpenReader(message),
+      }))
+      return nodes
+    }
+    // 只渲染 agent 消息的 Markdown；用户消息保持原文
+    if (mdEnabled && message.role === 'agent') {
+      const node = makeNode('div', { class: 'bubble-text md' })
+      try {
+        node.innerHTML = renderMarkdown(text)
+        // 公式/代码块懒水合：不等待、不阻塞首屏；失败只影响这条消息的公式/高亮显示
+        void hydrateRichContent(node).catch(() => {})
+      } catch (error) {
+        node.className = 'bubble-text'
+        node.textContent = text
+      }
+      nodes.push(node)
+      return nodes
+    }
+    nodes.push(makeNode('div', { class: 'bubble-text', text }))
+    return nodes
+  }
 
   /** 气泡内容：文本在上、附件在下。 */
   function bubbleNodes(message, contact = null) {
@@ -259,7 +404,7 @@ export function createRowBuilders(deps = {}) {
       )
     }
     const text = String(message.text ?? '').trim()
-    if (text) nodes.push(makeNode('div', { class: 'bubble-text', text }))
+    if (text) nodes.push(...textNodes(message, text))
     // 自己发的文件不留本地副本（原件还在原处），只缓存收到的
     const attachments = attachmentNodes(message.attachments, true)
     if (attachments.length > 0) nodes.push(makeNode('div', { class: 'attach-list' }, ...attachments))

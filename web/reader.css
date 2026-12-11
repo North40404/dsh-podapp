@@ -1,0 +1,232 @@
+/* 阅读器 iframe 内部样式（独立文档，不依赖 style.css）。
+ *
+ * 加载方：web/reader.mjs 的 buildReaderSrcdoc() 用 <link href="./reader.css"> 引入。
+ * 目标：全宽排版、比气泡宽松；表格/公式/代码块超宽时各自横滚，不撑破页面。
+ */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body.reader-page {
+  min-height: 100%;
+  padding: 18px 20px 32px;
+  background: #ffffff;
+  color: #1f2329;
+  font: 15.5px/1.75 -apple-system, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* ── 块级 ─────────────────────────────────────────────── */
+
+body.reader-page p {
+  margin: 0 0 12px;
+}
+
+body.reader-page h1,
+body.reader-page h2,
+body.reader-page h3,
+body.reader-page h4,
+body.reader-page h5,
+body.reader-page h6 {
+  margin: 20px 0 10px;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+body.reader-page h1 {
+  font-size: 22px;
+}
+body.reader-page h2 {
+  font-size: 20px;
+}
+body.reader-page h3 {
+  font-size: 18px;
+}
+body.reader-page h4 {
+  font-size: 16px;
+}
+body.reader-page h5 {
+  font-size: 15px;
+}
+body.reader-page h6 {
+  font-size: 14px;
+  color: #4b5563;
+}
+
+body.reader-page > :first-child {
+  margin-top: 0;
+}
+
+body.reader-page ul,
+body.reader-page ol {
+  margin: 0 0 12px;
+  padding-left: 24px;
+}
+
+body.reader-page li {
+  margin: 4px 0;
+}
+
+body.reader-page li > ul,
+body.reader-page li > ol {
+  margin: 4px 0;
+}
+
+body.reader-page blockquote {
+  margin: 0 0 14px;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid #d0d7de;
+  color: #4b5563;
+}
+
+body.reader-page hr {
+  height: 1px;
+  margin: 20px 0;
+  border: 0;
+  background: #e5e7eb;
+}
+
+body.reader-page strong {
+  font-weight: 600;
+}
+
+body.reader-page a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+}
+
+/* ── 行内代码 ─────────────────────────────────────────── */
+
+body.reader-page code.md-inline-code {
+  font: 0.88em/1.5 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+  padding: 1px 5px;
+  background: #f3f4f6;
+  border: 1px solid #e5e7eb;
+  border-radius: 4px;
+  white-space: break-spaces;
+}
+
+/* ── 代码块 ───────────────────────────────────────────── */
+
+body.reader-page pre.md-code {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  background: #f6f7f9;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  overflow-x: auto;
+  font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
+  white-space: pre;
+  tab-size: 2;
+  direction: ltr;
+  text-align: left;
+}
+
+body.reader-page pre.md-code code {
+  display: block;
+  font: inherit;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  white-space: inherit;
+  direction: ltr;
+  text-align: left;
+}
+
+/* 语言标签（Prism 主题只管 token 颜色，容器样式在这里） */
+body.reader-page pre.md-code[data-lang]::before {
+  content: attr(data-lang);
+  display: block;
+  margin: -2px 0 6px;
+  color: #8a9099;
+  font: 11px/1.4 ui-monospace, Consolas, monospace;
+  text-transform: lowercase;
+  user-select: none;
+}
+
+/* ── 表格（全宽，超宽横滚） ───────────────────────────── */
+
+body.reader-page .md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  margin: 0 0 14px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+}
+
+body.reader-page table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+body.reader-page th,
+body.reader-page td {
+  padding: 6px 10px;
+  border: 1px solid #e5e7eb;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+  word-break: normal;
+}
+
+body.reader-page th {
+  background: #f7f8fa;
+  font-weight: 600;
+}
+
+body.reader-page .md-align-left {
+  text-align: left;
+}
+body.reader-page .md-align-center {
+  text-align: center;
+}
+body.reader-page .md-align-right {
+  text-align: right;
+}
+
+/* ── 公式 ─────────────────────────────────────────────── */
+
+body.reader-page .md-math {
+  font-family: ui-monospace, Consolas, monospace;
+  font-style: italic;
+}
+
+body.reader-page .md-math-block {
+  display: block;
+  max-width: 100%;
+  padding: 4px 0;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+body.reader-page .katex-display {
+  max-width: 100%;
+  margin: 10px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* ── 其它 ─────────────────────────────────────────────── */
+
+body.reader-page img {
+  max-width: 100%;
+  height: auto;
+}
+
+body.reader-page .katex-error {
+  color: #b91c1c;
+}

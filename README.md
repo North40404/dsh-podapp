@@ -26,7 +26,7 @@ dsh-podbridge（DSH 插件，出站桥接）
 App **不直连 DSH，也不直连桥接**：所有请求都发给中继，中继按 `chatId → 账号 → 桥接连接` 路由。
 桥接反向连中继，所以手机在任何网络下只要有中继地址就能用。
 
-当前版本 **0.7.2**（安卓 `versionCode 22`）。
+当前版本 **0.8.0**（安卓 `versionCode 24`）。
 
 ---
 
@@ -48,8 +48,12 @@ App **不直连 DSH，也不直连桥接**：所有请求都发给中继，中�
 | **系统通知** | 🟡 只在页面活着时提醒；App 未打开收不到（没有厂商推送） |
 | **群规则面板** | ✅ 适用范围 / 触发器 / 限额 / 免打扰，在 DSH 的「Pod 桥接」里改（判定在桥接，客户端只负责 @ 与展示） |
 | **聊天页**：持久 DOM + 增量渲染，首屏 40 条、上滑加载更早、一键回到底部 | ✅ |
+| **Markdown 渲染**：agent 消息渲染 GFM 表格（可横向滑动）、KaTeX 公式、Prism 代码高亮；用户消息保持纯文本 | ✅ |
+| **长消息阅读器**：超过 200 字折叠为摘要，点「查看详情」进全屏阅读器 | ✅ |
+| **附件预览**：`.md` / `.markdown` / `.txt`（2 MB 内）点卡片本体在应用内预览；右侧圆形按钮单独下载 | ✅ |
+| **外链**：Markdown 里的链接交给系统浏览器打开（网页端复制链接提示） | ✅ |
 
-**还没有**：跨账号加群（邀请+同意）、群公告/投票、已读回执、离线推送、Markdown 渲染。
+**还没有**：跨账号加群（邀请+同意）、群公告/投票、已读回执、离线推送。
 
 ### 群触发规则不在客户端
 
@@ -100,9 +104,9 @@ DSH 设置 →「Pod 桥接」→ 填**同一个中继地址** + 刚注册的账
 |---|---|---|
 | 网页 | `node serve.mjs` → `http://127.0.0.1:8899` | 无（纯静态） |
 | Windows | Electron 壳：托盘常驻、关窗口不退出、内部静态服务 | `cd shell-windows && node build-portable.mjs` |
-| 安卓 | 系统 WebView + JS 桥：文件选择器、原生通知 | `cd shell-android && node build-apk.mjs` |
+| 安卓 | 系统 WebView + JS 桥：文件选择器、原生通知、外链 openUrl | `cd shell-android && node build-apk.mjs` |
 
-三端跑的是**同一份 `web/`**，业务代码零分叉；壳只提供能力（文件库、通知、窗口）。
+三端跑的是**同一份 `web/`**，业务代码零分叉；壳只提供能力（文件库、通知、窗口、外链）。
 安卓构建需要 JDK 21 + Android SDK + Gradle，见 [`shell-android/README.md`](shell-android/README.md)。
 
 **构建产物不要放在工作区里**（ACL 会让双击失效），放到任意普通目录。
@@ -125,13 +129,21 @@ DSH 设置 →「Pod 桥接」→ 填**同一个中继地址** + 刚注册的账
 web/                 界面（三端共用，唯一的界面源码）
 ├── index.html
 ├── app.js           门禁/路由、SSE、缓存、群聊、群文件、设置
+├── message-rows.mjs 消息行 / 气泡 / 附件卡片
+├── markdown.mjs     Markdown 渲染（GFM 子集）
+├── md-math.mjs      KaTeX 公式（懒加载）
+├── md-highlight.mjs Prism 代码高亮（懒加载）
+├── md-hydrate.mjs   公式 / 代码块的水合调度
+├── reader.mjs       全屏阅读器
+├── reader.css       阅读器样式
+├── vendor/          离线渲染依赖（KaTeX、Prism，含字体与 LICENSE）
 ├── archive.mjs      本地归档
 └── voice.mjs        录音与语音气泡
 shell-windows/       Electron 壳（窗口 / 托盘 / 内部静态服务 / 开机自启）
-shell-android/       安卓壳（WebView + FileStore + 通知桥）
-test/                node:test 单测（归档、语音）
+shell-android/       安卓壳（WebView + FileStore + 通知桥 + 外链）
+test/                node:test 单测（渲染、阅读器、附件卡片、归档、语音）
 serve.mjs            浏览器预览用静态服务器
-docs/                设计需求、组网、客户端使用说明
+docs/                设计需求、组网、客户端使用说明、渲染方案
 ```
 
 ## 数据存在哪
@@ -172,6 +184,7 @@ docs/                设计需求、组网、客户端使用说明
 - 通知只在 App 存活时有效。
 - 群成员上限 5 个 agent + 1 个账号（中继侧限制）。
 - 同一账号的私聊回复会推给该账号所有设备；绑定会话的所有助手输出都会进 App，建议给桥接绑专用聊天会话。
+- Markdown 只渲染常用子集（原始 HTML 不 passthrough）；过宽的表格在气泡内与阅读器里都靠横向滑动查看。
 
 ## 文档导航
 
@@ -182,6 +195,7 @@ docs/                设计需求、组网、客户端使用说明
 | [`shell-android/README.md`](shell-android/README.md) | 安卓壳：WebView、JS 桥、文件选择器、混合内容 |
 | `docs/pod-app-设计需求.md` | 完整设计：解耦、存储分层、文件策略、错误提示边界 |
 | `docs/客户端使用说明.md` | 面向用户的操作说明（含早期直连时代的章节，地址以本文为准） |
+| `docs/聊天页Markdown渲染.md` | 聊天气泡 / 阅读器的 Markdown 渲染范围与安全约定 |
 | `docs/pod-组网.md` | 外网访问：拓扑与排错顺序 |
 
 ## License

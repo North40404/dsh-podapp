@@ -1397,3 +1397,775 @@ body.viewer-open { overflow: hidden; }
   font-size: var(--fs-18);
   line-height: 1;
 }
+
+/* ══════════════════════════════════════════════════════════════════
+   Markdown 渲染（P1：气泡内 md + 查看详情按钮 + 最小阅读器）
+   ──────────────────────────────────────────────────────────────────
+   标记契约来自 web/markdown.mjs，方案见
+   docs/pod-app/聊天页Markdown渲染方案.md（v0.3 §5–§7、§11）：
+     <p> <h1>~<h6> <ul><li> <ol><li> <blockquote> <hr> <strong><em><del><a>
+     <code class="md-inline-code">
+     <pre class="md-code" data-lang="js"><code>…
+     <div class="md-table-wrap"><table><thead><tr><th class="md-align-*">…
+     <span class="md-math" data-display="0|1">LaTeX 原文</span>（水合前）
+     <button class="bubble-more">查看详情</button>
+     阅读器：.reader-overlay / .reader-header / .reader-title /
+             .reader-close / .reader-body
+
+   约束：
+   - 本段全部是【追加规则】，靠层叠覆盖上面 .bubble 的 white-space: pre-wrap，
+     不删改任何已有行；
+   - 气泡内排版紧凑（正文 14px、标题最大 16px）；阅读器更宽松；
+   - Chrome 88 基线：只用 flex gap / overflow / overscroll-behavior，
+     不使用 :has 等新特性做关键布局；
+   - .bubble.me 是蓝底白字，代码/表格/链接走"浅色半透明"方案保证对比度。
+   ══════════════════════════════════════════════════════════════════ */
+
+/* ── 气泡文本容器：两种形态 ─────────────────────────── */
+/* 普通气泡文本（用户消息、system）仍沿用 .bubble 的 pre-wrap */
+.bubble-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* agent 消息渲染态：交给 HTML 块级排版，不再保留源文本换行 */
+.bubble-text.md {
+  white-space: normal;
+}
+
+/* 超长消息的纯文本摘要：保留换行（pre-wrap），末尾带 … */
+.bubble-text.preview {
+  white-space: pre-wrap;
+}
+
+.bubble-text.md > :first-child {
+  margin-top: 0;
+}
+
+.bubble-text.md > :last-child {
+  margin-bottom: 0;
+}
+
+/* ── 行内元素（气泡内） ─────────────────────────────── */
+.bubble-text.md strong {
+  font-weight: 600;
+}
+
+.bubble-text.md em {
+  font-style: italic;
+}
+
+.bubble-text.md del {
+  opacity: 0.72;
+}
+
+.bubble-text.md a,
+.reader-body a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  word-break: break-all;
+}
+
+.bubble-text.md code.md-inline-code,
+.reader-body code.md-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86em;
+  line-height: 1.4;
+  padding: 1px 4px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: var(--radius-4);
+  background: #f1f3f5;
+  color: #111827;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── 块级排版（气泡内） ─────────────────────────────── */
+.bubble-text.md p {
+  margin: 5px 0;
+}
+
+.bubble-text.md h1,
+.bubble-text.md h2,
+.bubble-text.md h3,
+.bubble-text.md h4,
+.bubble-text.md h5,
+.bubble-text.md h6 {
+  margin: 10px 0 4px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: inherit;
+}
+
+.bubble-text.md h1 {
+  font-size: var(--fs-16);
+}
+
+.bubble-text.md h2 {
+  font-size: var(--fs-15);
+}
+
+.bubble-text.md h3 {
+  font-size: var(--fs-14);
+}
+
+.bubble-text.md h4 {
+  font-size: var(--fs-13);
+}
+
+.bubble-text.md h5 {
+  font-size: var(--fs-13);
+}
+
+.bubble-text.md h6 {
+  font-size: var(--fs-12);
+  color: #4b5563;
+}
+
+.bubble-text.md ul,
+.bubble-text.md ol {
+  margin: 5px 0;
+  padding-left: 20px;
+}
+
+.bubble-text.md li {
+  margin: 2px 0;
+}
+
+.bubble-text.md li > ul,
+.bubble-text.md li > ol {
+  margin: 2px 0;
+}
+
+.bubble-text.md blockquote {
+  margin: 6px 0;
+  padding: 1px 0 1px 10px;
+  border-left: 3px solid var(--line);
+  color: #4b5563;
+}
+
+.bubble-text.md hr {
+  height: 1px;
+  margin: 10px 0;
+  border: 0;
+  background: var(--line);
+}
+
+/* ── 代码块（气泡内 + 阅读器共用） ────────────────────── */
+.bubble-text.md pre.md-code,
+.reader-body pre.md-code {
+  position: relative;
+  max-width: 100%;
+  margin: 8px 0;
+  padding: 9px 11px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: pre;
+  word-break: normal;
+  border: 1px solid #e5e7eb;
+  border-radius: var(--radius-8);
+  background: #f6f7f9;
+  color: #111827;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-overflow-scrolling: touch;
+}
+
+.bubble-text.md pre.md-code code,
+.reader-body pre.md-code code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: pre;
+}
+
+/* 有语言标注时右上角显示小标签（P2 Prism 高亮也沿用这个 data-lang） */
+.bubble-text.md pre.md-code[data-lang]::before,
+.reader-body pre.md-code[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 3px;
+  right: 8px;
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  color: #9ca3af;
+  text-transform: lowercase;
+  pointer-events: none;
+}
+
+.bubble-text.md pre.md-code[data-lang],
+.reader-body pre.md-code[data-lang] {
+  padding-top: 20px;
+}
+
+/* ── 表格（气泡内 78% 宽 + 内部横滚） ─────────────────── */
+.bubble-text.md .md-table-wrap,
+.reader-body .md-table-wrap {
+  max-width: 100%;
+  margin: 8px 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border-radius: var(--radius-8);
+  -webkit-overflow-scrolling: touch;
+}
+
+.bubble-text.md table,
+.reader-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.bubble-text.md th,
+.bubble-text.md td,
+.reader-body th,
+.reader-body td {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+
+.bubble-text.md th,
+.reader-body th {
+  font-weight: 600;
+  background: rgba(0, 0, 0, 0.03);
+}
+
+.bubble-text.md th.md-align-left,
+.bubble-text.md td.md-align-left,
+.reader-body th.md-align-left,
+.reader-body td.md-align-left {
+  text-align: left;
+}
+
+.bubble-text.md th.md-align-center,
+.bubble-text.md td.md-align-center,
+.reader-body th.md-align-center,
+.reader-body td.md-align-center {
+  text-align: center;
+}
+
+.bubble-text.md th.md-align-right,
+.bubble-text.md td.md-align-right,
+.reader-body th.md-align-right,
+.reader-body td.md-align-right {
+  text-align: right;
+}
+
+.bubble-text.md td code.md-inline-code,
+.reader-body td code.md-inline-code {
+  font-size: 11px;
+}
+
+/* ── 公式占位（KaTeX 水合前显示 LaTeX 原文，P2 替换） ─────── */
+.bubble-text.md .md-math,
+.reader-body .md-math {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-style: italic;
+  font-size: 0.92em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bubble-text.md .md-math-block,
+.reader-body .md-math-block {
+  display: block;
+  max-width: 100%;
+  margin: 6px 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: pre;
+  word-break: normal;
+  border-radius: var(--radius-6);
+  background: rgba(0, 0, 0, 0.03);
+}
+
+/* ── 「查看详情」按钮 ─────────────────────────────────── */
+button.bubble-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  margin-top: 4px;
+  padding: 6px 2px;
+  border: 0;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--fs-13);
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+button.bubble-more:hover {
+  text-decoration: underline;
+}
+
+button.bubble-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ── me 气泡（蓝底白字）对比度适配 ─────────────────────── */
+/* 代码块用"白纸卡片"：蓝底上的浅色代码块，深色代码文字 */
+.bubble.me .bubble-text.md a,
+.bubble.me .bubble-text.md a:visited {
+  color: #dbeafe;
+}
+
+.bubble.me .bubble-text.md code.md-inline-code {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+}
+
+.bubble.me .bubble-text.md pre.md-code {
+  border-color: rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.94);
+  color: #111827;
+}
+
+.bubble.me .bubble-text.md pre.md-code[data-lang]::before {
+  color: #6b7280;
+}
+
+.bubble.me .bubble-text.md .md-table-wrap {
+  border: 1px solid rgba(255, 255, 255, 0.3);
+}
+
+.bubble.me .bubble-text.md th,
+.bubble.me .bubble-text.md td {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.bubble.me .bubble-text.md th {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.bubble.me .bubble-text.md th.md-align-left,
+.bubble.me .bubble-text.md td.md-align-left,
+.bubble.me .bubble-text.md th.md-align-center,
+.bubble.me .bubble-text.md td.md-align-center,
+.bubble.me .bubble-text.md th.md-align-right,
+.bubble.me .bubble-text.md td.md-align-right {
+  color: #fff;
+}
+
+.bubble.me .bubble-text.md blockquote {
+  border-left-color: rgba(255, 255, 255, 0.55);
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.bubble.me .bubble-text.md hr {
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.bubble.me .bubble-text.md .md-math-block {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.bubble.me button.bubble-more {
+  color: #dbeafe;
+}
+
+/* ── 最小阅读器（P1 纯文本；P3 升级为 iframe + md 渲染） ────── */
+.reader-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  color: var(--text);
+}
+
+.reader-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 6px 8px 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+}
+
+.reader-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reader-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-20);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.reader-close:hover {
+  background: #f3f4f6;
+}
+
+.reader-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.reader-close svg {
+  width: 22px;
+  height: 22px;
+  display: block;
+}
+
+/* P1 阅读器内容是纯文本原文：保留换行；P3 渲染 md 时给该元素加 .md 类切回 normal */
+.reader-body {
+  flex: 1;
+  overflow: auto;
+  padding: 14px 16px 32px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-15);
+  line-height: 1.7;
+  -webkit-overflow-scrolling: touch;
+}
+
+.reader-body.md {
+  white-space: normal;
+}
+
+body.reader-open {
+  overflow: hidden;
+}
+
+/* 阅读器内的 md 排版（P3 起用；P1 纯文本下这些选择器不命中，无副作用） */
+.reader-body p {
+  margin: 8px 0;
+}
+
+.reader-body h1,
+.reader-body h2,
+.reader-body h3,
+.reader-body h4,
+.reader-body h5,
+.reader-body h6 {
+  margin: 16px 0 6px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.reader-body h1 {
+  font-size: var(--fs-22);
+}
+
+.reader-body h2 {
+  font-size: var(--fs-20);
+}
+
+.reader-body h3 {
+  font-size: var(--fs-18);
+}
+
+.reader-body h4 {
+  font-size: var(--fs-16);
+}
+
+.reader-body h5 {
+  font-size: var(--fs-15);
+}
+
+.reader-body h6 {
+  font-size: var(--fs-14);
+  color: #4b5563;
+}
+
+.reader-body ul,
+.reader-body ol {
+  margin: 8px 0;
+  padding-left: 22px;
+}
+
+.reader-body li {
+  margin: 3px 0;
+}
+
+.reader-body blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 14px;
+  border-left: 4px solid var(--line);
+  color: #4b5563;
+}
+
+.reader-body hr {
+  height: 1px;
+  margin: 16px 0;
+  border: 0;
+  background: var(--line);
+}
+
+.reader-body pre.md-code {
+  margin: 10px 0;
+  padding: 12px 14px;
+  font-size: 13px;
+}
+
+.reader-body pre.md-code[data-lang] {
+  padding-top: 22px;
+}
+
+.reader-body table {
+  font-size: 13px;
+}
+
+.reader-body th,
+.reader-body td {
+  padding: 6px 10px;
+}
+
+.reader-body .md-table-wrap {
+  margin: 10px 0;
+}
+
+.reader-body .md-math-block {
+  margin: 8px 0;
+  padding: 8px 10px;
+}
+
+/* me 气泡里的「查看详情」常显下划线：浅蓝字在蓝底上不如在浅底上醒目 */
+.bubble.me button.bubble-more {
+  color: #dbeafe;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+   P3-C：附件卡片（预览 + 独立下载按钮）与阅读器 iframe
+   ──────────────────────────────────────────────────────────────────
+   类名契约：
+   - 卡片（message-rows.mjs）：div.attach-file（可读时加 .readable）
+       > .attach-icon + .attach-main > .attach-name / .attach-size
+       + button.attach-download（内含 svg，下竖箭头 + 底部横杠，stroke=currentColor）
+   - 阅读器（app.js）：.reader-overlay > .reader-header + iframe.reader-frame
+       （加载中可能显示 .reader-loading 占位）
+   本段全部是追加规则，靠层叠覆盖上面已有的 .attach-file / .reader-body，
+   不改任何已有行；Chrome 88 基线。
+   ══════════════════════════════════════════════════════════════════ */
+
+/* ── 附件卡片：布局稳定（不换行、名字省略号、按钮固定右侧） ── */
+.attach-file {
+  max-width: 100%;
+  flex-wrap: nowrap;
+}
+
+.attach-file .attach-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.attach-file .attach-name {
+  max-width: 100%;
+}
+
+.attach-file .attach-size {
+  white-space: nowrap;
+}
+
+/* 可读文件（md/txt）：整卡可点开预览 */
+.attach-file.readable {
+  cursor: pointer;
+}
+
+.attach-file.readable:hover {
+  border-color: #d1d5db;
+  background: #f9fafb;
+}
+
+.attach-file.readable:active {
+  background: #f3f4f6;
+}
+
+/* ── 附件卡片：右侧独立下载按钮（32×32 点击区） ────────── */
+button.attach-download {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: #6b7280;
+  line-height: 0;
+  cursor: pointer;
+}
+
+button.attach-download svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+}
+
+button.attach-download:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+button.attach-download:active {
+  background: #e5e7eb;
+}
+
+button.attach-download:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+
+/* me 气泡（蓝底白字）：卡片改半透明白，文字/图标/按钮转白，
+   避免"蓝气泡里一张惨白卡片"的割裂感，下载按钮用半透明白底 */
+.bubble.me .attach-file {
+  border-color: rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+.bubble.me .attach-file.readable:hover {
+  border-color: rgba(255, 255, 255, 0.5);
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.bubble.me .attach-file.readable:active {
+  background: rgba(255, 255, 255, 0.32);
+}
+
+.bubble.me .attach-size {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.bubble.me button.attach-download {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+.bubble.me button.attach-download:hover {
+  background: rgba(255, 255, 255, 0.28);
+  color: #fff;
+}
+
+.bubble.me button.attach-download:active {
+  background: rgba(255, 255, 255, 0.36);
+}
+
+/* ── 阅读器：iframe 内容区 ───────────────────────────── */
+.reader-body {
+  min-height: 0;
+}
+
+iframe.reader-frame {
+  display: block;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  border: 0;
+  background: #fff;
+}
+
+/* 兜底：若 iframe 被放进 .reader-body（非 flex 父级），给它一个可用高度 */
+.reader-body > iframe.reader-frame {
+  min-height: 70vh;
+}
+
+/* iframe 加载前的占位文字（可选类；app.js 用不用都不影响 iframe） */
+.reader-loading {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 16px;
+  color: var(--muted);
+  font-size: var(--fs-13);
+  text-align: center;
+}
+
+/* ══════════ 0.8.0 测试反馈修订：卡片下载按钮可见性 / 宽表横滚 / 代码块方向 ══════════
+   本段仍为追加规则，不改已有行。 */
+
+/* 下载按钮：圆形描边（参考反馈截图），图标由 SVG(createElementNS) 绘制
+   —— 之前用 createElement('svg') 得到 HTMLUnknownElement，图标不渲染，看着像"没有按钮"。 */
+button.attach-download {
+  width: 30px;
+  height: 30px;
+  border: 1px solid #e5e7eb;
+  border-radius: 50%;
+  background: #fff;
+  color: #4b5563;
+}
+
+button.attach-download:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.bubble.me button.attach-download {
+  border-color: rgba(255, 255, 255, 0.6);
+  background: rgba(255, 255, 255, 0.92);
+  color: #111827;
+}
+
+.bubble.me button.attach-download:hover {
+  background: #fff;
+}
+
+/* 代码块：明确 ltr/左对齐，避免 WebView 把 pre 的横向滚动位置留在末尾、左侧被裁掉 */
+.bubble-text.md pre.md-code,
+.bubble-text.md pre.md-code code {
+  direction: ltr;
+  text-align: left;
+}
+
+.bubble-text.md pre.md-code code {
+  display: block;
+}
+
+/* 宽表：按自然宽度排版（超过气泡就由 .md-table-wrap 横滚），不压成 100% 挤在一起 */
+.bubble-text.md .md-table-wrap table,
+.reader-body .md-table-wrap table {
+  width: max-content;
+  min-width: 100%;
+}
+
+/* 宽表：单元格不换行（否则窄气泡里中文会被逐字竖排），列宽由内容撑开、超出就横滑 */
+.bubble-text.md .md-table-wrap th,
+.bubble-text.md .md-table-wrap td {
+  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
+}

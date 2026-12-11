@@ -33,6 +33,9 @@ import { archiveKey, pickOlder } from './archive.mjs'
 import { createChatView } from './chat-view.mjs'
 import { olderFromMemory, pageExhausted, trimProtected } from './chat-window.mjs'
 import { createRowBuilders } from './message-rows.mjs'
+import { renderMarkdown } from './markdown.mjs'
+import { hydrateRichContent } from './md-hydrate.mjs'
+import { READER_MAX_BYTES, buildReaderSrcdoc, decodeBase64Utf8 } from './reader.mjs'
 import {
   compareMessages,
   dedupeKey,
@@ -200,7 +203,14 @@ const state = {
     renders: 0,
     chatMounts: 0,
     lastMountMs: 0,
+    // P1 首开计时：mount（建首屏行）与 attach（挂 DOM + 滚到底）分开计；首帧在 openChat 里测
+    lastAttachMs: 0,
+    lastPaintMs: 0,
+    activeMsgCount: 0,
     domRows: 0,
+    // Markdown 渲染调试开关：pod.debug.mdEnabled='0' 关闭；pod.debug.mdLimit 覆盖 200 字上限
+    mdEnabled: read('pod.debug.mdEnabled') !== '0',
+    mdLimit: Math.max(1, Math.floor(Number(read('pod.debug.mdLimit')) || 200)),
     // 麦克风自检最近一次结果（纯文本，设置页重建后仍能显示）与完成时间
     micTest: '',
     micTestAt: 0,
@@ -1105,6 +1115,7 @@ function initContacts() {
 
 /** 打开会话页（联系人列表点群聊走这里；私聊行点进的是资料页）。 */
 function openChat(contact) {
+  const openedAt = nowMs()
   // 切会话前取消录音（麦克风不能跨会话继续录，实现要点 8.5）
   voiceSession.cancelAll()
   persistMessages()
@@ -1118,10 +1129,12 @@ function openChat(contact) {
   navPush()
   state.view = 'chat'
   render()
+  markChatPaint(openedAt)
 }
 
 /** 切到某个对话：先把当前对话存回去，再装载目标对话。 */
 function openContact(chatId) {
+  const openedAt = nowMs()
   const target = state.contacts.find((item) => item.chatId === chatId)
   if (!target) return
   // 切会话前取消录音（麦克风不能跨会话继续录，实现要点 8.5）
@@ -1136,6 +1149,7 @@ function openContact(chatId) {
   navPush()
   state.view = 'chat'
   render()
+  markChatPaint(openedAt)
 }
 
 /** 打开归档库（复用文件库同一个 IndexedDB）。 */
@@ -2520,6 +2534,253 @@ function closeImageViewer() {
   document.body.classList.remove('viewer-open')
 }
 
+// ── 阅读器（P3：Markdown 渲染 + sandbox iframe）─────────────────────────
+//
+// 数据流：openReader/openFileReader → 隐藏容器 renderMarkdown → hydrateRichContent
+//        → 取 container.innerHTML 包成 srcdoc → iframe 展示。
+// 为什么用 iframe：阅读器排版与聊天页完全隔离；sandbox 只给 allow-same-origin、
+// 不开 allow-scripts —— 即使渲染结果被投毒，iframe 里也执行不了脚本。
+// 关闭：× / Esc / 安卓返回键（window.__podBack 优先级最高）。
+let readerEl = null
+let readerPrevBodyOverflow = ''
+let readerLoadToken = 0
+
+/** 新建阅读器覆盖层（标题 + × + 内容容器 + 加载中占位）。 */
+function newReaderOverlay(titleText) {
+  closeReader()
+  const titleNode = makeNode('div', { class: 'reader-title', text: titleText })
+  const closeBtn = makeNode('button', { class: 'reader-close', type: 'button', text: '×', title: '关闭' })
+  const header = makeNode('div', { class: 'reader-header' }, titleNode, closeBtn)
+  const loading = makeNode('div', { class: 'reader-loading', text: '加载中…' })
+  loading.style.cssText = 'padding:32px 16px;text-align:center;color:#8a9099;font-size:14px;'
+  const body = makeNode('div', { class: 'reader-body' }, loading)
+  body.style.cssText = 'flex:1 1 auto;min-height:0;display:flex;flex-direction:column;overflow:hidden;'
+  const overlay = makeNode('div', {
+    class: 'reader-overlay',
+    // 键盘 Esc 关闭需要可聚焦；全屏布局/配色由 style.css 的 .reader-* 负责
+    tabindex: '-1',
+  }, header, body)
+  // 可聚焦元素被聚焦时浏览器会画默认焦点框，覆盖层不需要
+  overlay.style.outline = 'none'
+  overlay.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeReader()
+    }
+  })
+  closeBtn.addEventListener('click', (event) => {
+    event.stopPropagation()
+    closeReader()
+  })
+  readerPrevBodyOverflow = document.body.style.overflow
+  document.body.style.overflow = 'hidden'
+  document.body.classList.add('reader-open')
+  document.body.append(overlay)
+  readerEl = overlay
+  // 阅读器打开期间不让输入框继续抢焦点 / 弹键盘
+  try {
+    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+      document.activeElement.blur()
+    }
+  } catch {}
+  try { overlay.focus() } catch {}
+  return { overlay, body }
+}
+
+/** 关闭阅读器并恢复页面滚动；同时让在途的异步加载失效。 */
+function closeReader() {
+  readerLoadToken += 1
+  if (!readerEl) return
+  readerEl.remove()
+  readerEl = null
+  document.body.classList.remove('reader-open')
+  document.body.style.overflow = readerPrevBodyOverflow
+  readerPrevBodyOverflow = ''
+}
+
+/** Markdown → 水合后的安全 HTML（供 iframe srcdoc 使用）。 */
+async function renderReaderHtml(text) {
+  const holder = document.createElement('div')
+  try {
+    holder.innerHTML = renderMarkdown(text)
+  } catch {
+    holder.textContent = String(text ?? '')
+    return holder.innerHTML
+  }
+  try {
+    await hydrateRichContent(holder)
+  } catch {
+    // 水合失败（公式/高亮没加载）也照常显示：此时还是 LaTeX 原文 / 纯代码
+  }
+  return holder.innerHTML
+}
+
+/** 把渲染结果挂到 iframe；srcdoc 不含任何 script。 */
+function mountReaderFrame(body, html) {
+  const iframe = makeNode('iframe', {
+    class: 'reader-frame',
+    title: '内容预览',
+    sandbox: 'allow-same-origin',
+  })
+  // 视觉/布局兜底：.reader-frame 的样式在 style.css 里，这里先保证可用
+  iframe.style.cssText = 'flex:1 1 auto;width:100%;min-height:0;border:0;background:#fff;display:block;'
+  iframe.addEventListener('load', () => bindReaderLinks(iframe))
+  body.replaceChildren(iframe)
+  iframe.srcdoc = buildReaderSrcdoc(html)
+}
+
+/** 是否是允许打开的链接（http/https/mailto）。 */
+function isSafeExternalUrl(url) {
+  return /^(https?:\/\/|mailto:)/i.test(String(url ?? '').trim())
+}
+
+/** 打开外链：优先原生 openUrl（P4 才有），否则复制链接并提示。 */
+function openExternalLink(url) {
+  const native = nativeFs()
+  if (native && typeof native.openUrl === 'function') {
+    try {
+      native.openUrl(url)
+      return
+    } catch {
+      // 掉到复制兜底
+    }
+  }
+  void copyTextForUser(url).then((ok) => {
+    setStatus(ok ? `链接已复制：${url}` : `无法打开链接：${url}`)
+  })
+}
+
+/**
+ * 气泡里的 Markdown 链接：WebView 里点 <a href> 是一次页面导航（历史多一页、返回键重载 SPA），
+ * 必须在父页面统一拦截，交给 openExternalLink（原生 openUrl / 复制回退）。
+ * 阅读器 iframe 里的链接由 bindReaderLinks 单独处理（document 级监听看不到 iframe 内部）。
+ */
+document.addEventListener(
+  'click',
+  (event) => {
+    const target = event.target
+    if (!target || typeof target.closest !== 'function') return
+    const anchor = target.closest('.bubble-text.md a[href]')
+    if (!anchor) return
+    event.preventDefault()
+    const href = String(anchor.getAttribute('href') ?? '').trim()
+    if (!isSafeExternalUrl(href)) return
+    openExternalLink(href)
+  },
+  true,
+)
+
+/** 阅读器 iframe 里的链接点击拦截（allow-same-origin 允许父页面访问 contentDocument）。 */
+function bindReaderLinks(iframe) {
+  let doc = null
+  try {
+    doc = iframe.contentDocument
+  } catch {
+    doc = null
+  }
+  if (!doc || typeof doc.addEventListener !== 'function') return
+  doc.addEventListener(
+    'click',
+    (event) => {
+      const target = event.target
+      const anchor = target && typeof target.closest === 'function' ? target.closest('a[href]') : null
+      if (!anchor) return
+      event.preventDefault()
+      const href = String(anchor.getAttribute('href') ?? '').trim()
+      if (!isSafeExternalUrl(href)) return
+      openExternalLink(href)
+    },
+    true,
+  )
+}
+
+/** 打开「查看详情」：消息原文 → md 渲染 → 阅读器。 */
+async function openReader(message) {
+  const text = String(message?.text ?? '')
+  const { body } = newReaderOverlay('消息详情')
+  const token = ++readerLoadToken
+  try {
+    const html = await renderReaderHtml(text)
+    if (token !== readerLoadToken || !readerEl) return
+    mountReaderFrame(body, html)
+  } catch {
+    if (token !== readerLoadToken || !readerEl) return
+    const pre = makeNode('pre', { class: 'reader-body', text })
+    pre.style.cssText = 'flex:1 1 auto;min-height:0;overflow:auto;padding:16px;white-space:pre-wrap;word-break:break-word;font-size:14px;'
+    body.replaceChildren(pre)
+  }
+}
+
+/**
+ * 打开 md/txt 附件预览。
+ *
+ * 读取顺序：本地文件库（PodShell.readFile → base64）→ 中继 /files/<id>。
+ * 大小判定不拉全文：附件消息自带 size；中继分支再按文本长度兜底。
+ */
+async function openFileReader(attachment) {
+  const id = String(attachment?.id ?? '')
+  const name = String(attachment?.name ?? '文件')
+  const size = Number(attachment?.size) || 0
+  if (size > READER_MAX_BYTES) {
+    setStatus('文件过大，无法在应用内预览')
+    return
+  }
+  if (!id) {
+    setStatus('文件读取失败')
+    return
+  }
+  const { body } = newReaderOverlay(name || '文件预览')
+  const token = ++readerLoadToken
+  const fail = () => {
+    if (token !== readerLoadToken || !readerEl) return
+    setStatus('文件读取失败')
+    closeReader()
+  }
+  let content = ''
+  // 1) 本地文件库（安卓壳）
+  const native = nativeFs()
+  if (native && typeof native.readFile === 'function') {
+    try {
+      const raw = native.readFile(id)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && parsed.ok === true && typeof parsed.data === 'string') {
+          content = decodeBase64Utf8(parsed.data)
+        }
+      }
+    } catch {
+      content = ''
+    }
+  }
+  // 2) 中继
+  if (!content) {
+    try {
+      const res = await fetch(`${state.server}/files/${encodeURIComponent(id)}?token=${encodeURIComponent(state.token)}`)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      content = await res.text()
+      if (content.length > READER_MAX_BYTES) {
+        if (token === readerLoadToken && readerEl) setStatus('文件过大，无法在应用内预览')
+        closeReader()
+        return
+      }
+    } catch {
+      fail()
+      return
+    }
+  }
+  if (token !== readerLoadToken || !readerEl) return
+  try {
+    const html = await renderReaderHtml(content)
+    if (token !== readerLoadToken || !readerEl) return
+    mountReaderFrame(body, html)
+  } catch {
+    if (token !== readerLoadToken || !readerEl) return
+    const pre = makeNode('pre', { class: 'reader-body', text: content })
+    pre.style.cssText = 'flex:1 1 auto;min-height:0;overflow:auto;padding:16px;white-space:pre-wrap;word-break:break-word;font-size:14px;'
+    body.replaceChildren(pre)
+  }
+}
+
 /**
  * 返回键分发（安卓壳的 onBackPressed 调这个）。
  * 顺序：预览层 → 对话 → 资料/编辑页 → 设置分类；返回 false 表示让原生处理（退出 App）。
@@ -2571,6 +2832,10 @@ function navReset() {
 }
 
 window.__podBack = () => {
+  if (readerEl) {
+    closeReader()
+    return true
+  }
   if (imageViewerEl) {
     closeImageViewer()
     return true
@@ -3433,6 +3698,21 @@ const rowBuilders = createRowBuilders({
   state,
   getDisplay: chatDisplay,
   isMine,
+  // Markdown 渲染（P1）：debug 开关 + 字数上限；超限消息的「查看详情」进阅读器
+  mdEnabled: state.debug.mdEnabled,
+  mdLimit: state.debug.mdLimit,
+  onOpenReader: (message) => openReader(message),
+  // Markdown 附件预览（P3）：md/txt 卡片本体点击 → 阅读器；下载按钮独立（见 message-rows）
+  onPreviewFile: (attachment) => openFileReader(attachment),
+  // 不可预览文件被点本体时先问一句再下载（统一下载方式：下载只走右侧按钮）
+  onRequestDownload: (attachment, run) => {
+    const name = String(attachment?.name ?? '文件')
+    try {
+      if (window.confirm(`该文件不支持预览，是否下载「${name}」？`)) run()
+    } catch {
+      run()
+    }
+  },
   // 等价旧 renderChat 内联的头像点击四步
   onAvatarClick: (mine) => {
     state.profileWho = mine ? 'me' : 'agent'
@@ -3448,6 +3728,18 @@ let chatView = null
 /** 高精度计时：优先 performance.now，测试/老环境退回 Date.now。 */
 function nowMs() {
   return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()
+}
+
+/**
+ * 记录「点击进会话 → 首帧」耗时。
+ * rAF 回调在首帧绘制前执行，作为近似值足够对比改动前后；requestAnimationFrame 缺失时跳过。
+ */
+function markChatPaint(startedAt) {
+  if (typeof requestAnimationFrame !== 'function') return
+  requestAnimationFrame(() => {
+    if (state.view !== 'chat') return
+    state.debug.lastPaintMs = Math.round((nowMs() - startedAt) * 10) / 10
+  })
 }
 
 /** 当前会话的群成员列表（@ 条用；私聊返回空数组）。 */
@@ -3592,9 +3884,13 @@ function renderChatView() {
     chatView = createChatView(chatViewContext())
     state.debug.chatMounts += 1
     chatView.mount(contact, contact.messages, { display })
+    const mountedAt = nowMs()
     el.view.replaceChildren()
     chatView.attach(el.view)
-    state.debug.lastMountMs = Math.round((nowMs() - startedAt) * 10) / 10
+    const attachedAt = nowMs()
+    state.debug.lastMountMs = Math.round((mountedAt - startedAt) * 10) / 10
+    state.debug.lastAttachMs = Math.round((attachedAt - mountedAt) * 10) / 10
+    state.debug.activeMsgCount = Array.isArray(contact.messages) ? contact.messages.length : 0
     // 新实例的行都是按最新资料建的，清掉待刷新标记
     chatRowsDirty = false
     syncChatWindowState()
@@ -3606,6 +3902,7 @@ function renderChatView() {
     chatView.attach(el.view)
   }
   chatView.mount(contact, contact.messages, { display })
+  state.debug.activeMsgCount = Array.isArray(contact.messages) ? contact.messages.length : 0
   // 昵称/头像/显示开关在其它页面改过：持久行不会自己更新，回到聊天页时补重建一次
   if (chatRowsDirty) {
     chatRowsDirty = false
@@ -5297,10 +5594,15 @@ function renderSettingsAbout() {
           ? `SSE 帧 ${state.debug.frames}（消息 ${state.debug.msgs} / 应用 ${state.debug.applied} / 过滤 ${state.debug.filtered}）`
             + `，最后到达 ${state.debug.lastFrameAt ? Math.round((Date.now() - state.debug.lastFrameAt) / 1000) + ' 秒前' : '—'}`
           : '（这个页面版本没有计数器，请强制刷新）'),
-      // P0 度量：改造前后对比 render 次数、聊天页挂载次数/耗时/行数
+      // P0 度量 + P1 首开计时：mount / attach / 首帧 / 会话消息数 / 挂载行
       makeNode('div', { class: 'hint' },
-        `渲染 ${state.debug.renders} 次 · 聊天页挂载 ${state.debug.chatMounts} 次`
-        + `（上次 ${state.debug.lastMountMs} ms，DOM ${state.debug.domRows} 行）`),
+        `渲染 ${state.debug.renders} 次 · 聊天页挂载 ${state.debug.chatMounts} 次`),
+      makeNode('div', { class: 'hint' },
+        `上次 mount ${state.debug.lastMountMs} ms · attach ${state.debug.lastAttachMs} ms`
+        + ` · 首帧 ${state.debug.lastPaintMs} ms · 会话消息 ${state.debug.activeMsgCount} 条`
+        + ` · 挂载行 ${state.debug.domRows}`),
+      makeNode('div', { class: 'hint' },
+        `Markdown 渲染：${state.debug.mdEnabled ? '开' : '关'}（上限 ${state.debug.mdLimit} 字）`),
       state.debug?.lastError
         ? makeNode('div', { class: 'hint' }, `最后一次错误：${state.debug.lastError}`)
         : null,

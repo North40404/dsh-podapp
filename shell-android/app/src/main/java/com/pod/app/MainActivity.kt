@@ -300,6 +300,26 @@ class MainActivity : AppCompatActivity() {
                 getSystemService(DownloadManager::class.java).enqueue(request)
             }
         }
+
+        /**
+         * 打开外部链接（聊天里 Markdown 渲染出的链接）。
+         *
+         * 为什么必须交给原生：WebView 里直接点 <a> 是一次整页导航（历史多一页、返回键会重载 SPA），
+         * 而且 javascript:/data: 这类 scheme 不能交给系统解析。这里只放行 http/https/mailto，
+         * 其余 scheme 直接忽略；启动失败（没有浏览器/邮件客户端）也吞掉——JS 侧会回退成复制链接。
+         */
+        @JavascriptInterface
+        fun openUrl(url: String) {
+            val raw = url.trim()
+            val lower = raw.lowercase(java.util.Locale.ROOT)
+            val allowed = lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("mailto:")
+            if (!allowed) return
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(raw))
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+            }
+        }
     }
 
     private fun postNotification(title: String, body: String, chatId: String) {

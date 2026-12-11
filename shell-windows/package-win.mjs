@@ -7,11 +7,21 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { build, verifyFreshness } from '../scripts/build.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const WEB_SRC = path.join(HERE, '..', 'web')
 const WEB_DEST = path.join(HERE, 'web')
 const OUT = path.join(HERE, 'dist')
+
+// 0. 先构建 TS 并校验产物新鲜度，避免把旧 JS 打进 Pod.exe
+try {
+  build()
+  verifyFreshness()
+} catch (error) {
+  console.error(`构建失败：${error?.message ?? error}`)
+  process.exit(1)
+}
 
 if (!fs.existsSync(WEB_SRC)) {
   console.error(`找不到界面目录：${WEB_SRC}`)

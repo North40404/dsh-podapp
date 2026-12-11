@@ -21,8 +21,8 @@ android {
         applicationId = "com.pod.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "0.8.1"
+        versionCode = 31
+        versionName = "0.9.0"
     }
 
     signingConfigs {

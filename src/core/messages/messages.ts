@@ -4,7 +4,12 @@
 // 重连回放不能重复入账、发送中→已发只更新一行。这些规则写错时，只有真机
 // 收发几百条、断网重连几次才可能撞见；拆成不碰 DOM / storage / 全局状态的
 // 纯函数之后，边界条件可以直接单测（见 test/messages.test.mjs）。
+//
+// 类型约定（P2）：入参按 Message 收——它把"字段可能缺失"如实写进类型，
+// 读取前先兜底；纯函数对非对象入参保留运行时守卫（旧缓存/调用方 bug 仍会传脏值）。
 // 接口约定见 docs/聊天页增量渲染实现要点.md 第 2 节。
+
+import type { Message } from '../types.js'
 
 /** 兜底身份取正文前多少字：与旧的 messageKey 对齐，方便对照旧缓存排查。 */
 const TEXT_PREFIX = 40
@@ -14,21 +19,21 @@ const TEXT_PREFIX = 40
  * pending/failed 只对「这次运行」有意义；url/blob 是内存里的临时对象，
  * 写进 localStorage 既没用又浪费配额（旧版把 pending 写进去，重开后永远是"发送中…"）。
  */
-const TRANSIENT_FIELDS = ['pending', 'failed', 'url', 'objectUrl', 'blob']
+const TRANSIENT_FIELDS: readonly string[] = ['pending', 'failed', 'url', 'objectUrl', 'blob']
 
 /** 统一取数字：旧缓存/中继字段可能缺失，非法值一律当 0。 */
-function toNumber(value) {
+function toNumber(value: unknown): number {
   const n = Number(value)
   return Number.isFinite(n) ? n : 0
 }
 
 /** 会话 id 一律按字符串比对：数字和字符串混用时不会漏判。 */
-function chatIdOf(message) {
+function chatIdOf(message: Message | null | undefined): string {
   return String(message?.chatId ?? '')
 }
 
 /** 兜底身份：既没有 clientMsgId 也没有 seq 的旧数据，用「会话+时间+文本前缀」。 */
-function fallbackKey(message) {
+function fallbackKey(message: Message | null | undefined): string {
   const text = String(message?.text ?? '').slice(0, TEXT_PREFIX)
   return `f:${chatIdOf(message)}|${toNumber(message?.at)}|${text}`
 }
@@ -42,10 +47,9 @@ function fallbackKey(message) {
  * - 服务端消息：`s:<chatId>|<seq>`。
  * - 都没有（旧缓存）：`f:<chatId>|<at>|<文本前 40 字>`。
  *
- * @param {object} message
- * @returns {string} 空字符串表示不是合法消息
+ * @returns 空字符串表示不是合法消息
  */
-export function nodeKey(message) {
+export function nodeKey(message: Message | null | undefined): string {
   if (!message || typeof message !== 'object') return ''
   const clientMsgId = String(message.clientMsgId ?? '')
   if (clientMsgId) return `c:${clientMsgId}`
@@ -65,11 +69,8 @@ export function nodeKey(message) {
  *
  * 注意：乐观消息 `settleOptimistic` 之后，dedupeKey 会从 `c:...` 变成 `s:...`，
  * 调用方的去重索引（Map<dedupeKey, message>）要在这时补上新键、删掉旧键。
- *
- * @param {object} message
- * @returns {string}
  */
-export function dedupeKey(message) {
+export function dedupeKey(message: Message | null | undefined): string {
   if (!message || typeof message !== 'object') return ''
   const seq = toNumber(message.seq)
   if (seq > 0) return `s:${chatIdOf(message)}|${seq}`
@@ -86,11 +87,9 @@ export function dedupeKey(message) {
  * `{type:'agent', id: chatId}`，所以只有 sender.id === 自己的中继账号才算我。
  * sender 是对象但没有 id（旧数据）时退回 role 判断，和老逻辑保持一致。
  *
- * @param {object} message
- * @param {string} relayAccount 当前登录的中继账号（可能为空 = 未登录）
- * @returns {boolean}
+ * @param relayAccount 当前登录的中继账号（可能为空 = 未登录）
  */
-export function isMine(message, relayAccount) {
+export function isMine(message: Message | null | undefined, relayAccount: string | null | undefined): boolean {
   if (!message || typeof message !== 'object') return false
   const sender = message.sender && typeof message.sender === 'object' ? message.sender : null
   if (sender) {
@@ -109,9 +108,9 @@ export function isMine(message, relayAccount) {
  * seq<=0 是本地乐观消息：它稍后会拿到真 seq，同一毫秒时应排在服务端消息
  * **之后**，否则"发送中"的气泡会插到已确认消息前面。
  *
- * @returns {number} 负数 a 在前，正数 b 在前，0 相等
+ * @returns 负数 a 在前，正数 b 在前，0 相等
  */
-export function compareMessages(a, b) {
+export function compareMessages(a: Message | null | undefined, b: Message | null | undefined): number {
   const atA = toNumber(a?.at)
   const atB = toNumber(b?.at)
   if (atA !== atB) return atA - atB
@@ -127,11 +126,8 @@ export function compareMessages(a, b) {
 
 /**
  * 升序排序，返回新数组（不原地改）。调用方要原地改时自己 splice 回去。
- *
- * @param {object[]} list
- * @returns {object[]}
  */
-export function sortMessages(list) {
+export function sortMessages<M extends Message>(list: readonly M[] | null | undefined): M[] {
   const copy = Array.isArray(list) ? list.slice() : []
   return copy.sort(compareMessages)
 }
@@ -139,13 +135,15 @@ export function sortMessages(list) {
 /**
  * 升序插入（原地 splice），返回是否真的新增。
  *
- * @param {object[]} list 目标数组（原地修改）
- * @param {object} message
- * @param {{ hasDuplicate?: (key: string) => boolean }} [options]
- *   hasDuplicate 收到的是 dedupeKey(message)，命中即视为重复、不插入。
- * @returns {boolean} 插入返回 true，重复/入参非法返回 false
+ * @param list 目标数组（原地修改）
+ * @param options.hasDuplicate 收到的是 dedupeKey(message)，命中即视为重复、不插入
+ * @returns 插入返回 true，重复/入参非法返回 false
  */
-export function insertSorted(list, message, { hasDuplicate } = {}) {
+export function insertSorted<M extends Message>(
+  list: M[],
+  message: M,
+  { hasDuplicate }: { hasDuplicate?: (key: string) => boolean } = {},
+): boolean {
   if (!Array.isArray(list) || !message || typeof message !== 'object') return false
   if (typeof hasDuplicate === 'function') {
     const key = dedupeKey(message)
@@ -172,11 +170,12 @@ export function insertSorted(list, message, { hasDuplicate } = {}) {
  *
  * 只按 (chatId, seq) 匹配、不比对 at：两边的 at 本来就可能因为时钟不同而不同。
  *
- * @param {object[]} list
- * @param {object} message 回放回来的服务端消息
- * @returns {object|null}
+ * @param message 回放回来的服务端消息
  */
-export function findReplayTarget(list, message) {
+export function findReplayTarget<M extends Message>(
+  list: readonly M[] | null | undefined,
+  message: Message | null | undefined,
+): M | null {
   if (!Array.isArray(list) || !message || typeof message !== 'object') return null
   const seq = toNumber(message.seq)
   if (seq <= 0) return null
@@ -196,12 +195,11 @@ export function findReplayTarget(list, message) {
  *
  * 只改对象字段，**不保证数组顺序**：at 换成服务器时间后顺序可能变化，
  * 是否重排由调用方决定（ChatView 只更新单行，不重排时顺序要等下一次全量同步）。
- *
- * @param {object[]} list
- * @param {{ clientMsgId: string, seq?: number, at?: number }} settled
- * @returns {object|null} 被改的那条；找不到返回 null
  */
-export function settleOptimistic(list, { clientMsgId, seq, at } = {}) {
+export function settleOptimistic(
+  list: Message[] | null | undefined,
+  { clientMsgId, seq, at }: { clientMsgId?: string | number; seq?: unknown; at?: unknown } = {},
+): Message | null {
   if (!Array.isArray(list)) return null
   const id = String(clientMsgId ?? '')
   if (!id) return null
@@ -222,12 +220,8 @@ export function settleOptimistic(list, { clientMsgId, seq, at } = {}) {
 
 /**
  * 乐观消息发送失败：按 clientMsgId 标成失败（气泡下方显示「⚠ 发送失败」）。
- *
- * @param {object[]} list
- * @param {string} clientMsgId
- * @returns {object|null}
  */
-export function failOptimistic(list, clientMsgId) {
+export function failOptimistic(list: Message[] | null | undefined, clientMsgId: string | null | undefined): Message | null {
   if (!Array.isArray(list)) return null
   const id = String(clientMsgId ?? '')
   if (!id) return null
@@ -245,31 +239,34 @@ export function failOptimistic(list, clientMsgId) {
 /**
  * 持久化前剥掉瞬时字段，返回新对象（浅拷贝，附件/提及数组按引用带过去，JSON 序列化不关心）。
  *
- * @param {object} message
- * @returns {object} 非对象原样返回
+ * 类型上仍返回同一条消息：运行时只少了瞬时字段，调用方（storage 层）不需要改签名。
+ *
+ * @returns 非对象原样返回
  */
-export function stripTransient(message) {
+export function stripTransient<M extends Message>(message: M): M {
   if (!message || typeof message !== 'object') return message
   // 消息一定是对象；传进来数组/其它容器说明调用方有 bug，原样退回去，别悄悄改成普通对象
   if (Array.isArray(message)) return message
-  const next = {}
+  const next: Record<string, unknown> = {}
   for (const key of Object.keys(message)) {
     if (TRANSIENT_FIELDS.indexOf(key) >= 0) continue
     next[key] = message[key]
   }
-  return next
+  // 这里必须断言：Record<string, unknown> 丢失了 M 的泛型关联，无法直接赋给 M。
+  // 运行时是"同一条消息去掉瞬时字段"，类型上 M 的可选字段允许缺失，所以断言成立。
+  return next as M
 }
 
 /**
  * 从缓存读回时归一瞬时状态：旧版本会把 pending:true 写进 localStorage，
  * 读回来永远等不到结果，会一直显示「发送中…」。统一按失败处理，用户能看懂。
  *
- * @param {object} message
- * @returns {object} 没有瞬时状态时返回原对象（保持引用，避免无谓拷贝）
+ * @returns 没有瞬时状态时返回原对象（保持引用，避免无谓拷贝）
  */
-export function normalizeLoaded(message) {
+export function normalizeLoaded<M extends Message>(message: M): M {
   if (!message || typeof message !== 'object') return message
   if (message.pending === true || message.failed === true) {
+    // 展开后类型仍满足 M（M 只要求 Message 的字段，pending/failed 是其中两个）
     return { ...message, pending: false, failed: true }
   }
   return message
@@ -280,12 +277,8 @@ export function normalizeLoaded(message) {
  *
  * 系统消息（role==='system'，只有桥接能发）不算未读：它不是"有人找你"，
  * 保持旧版行为，避免群公告之类把角标顶起来。
- *
- * @param {object} message
- * @param {string} relayAccount
- * @returns {boolean}
  */
-export function shouldCountUnread(message, relayAccount) {
+export function shouldCountUnread(message: Message | null | undefined, relayAccount: string | null | undefined): boolean {
   if (!message || typeof message !== 'object') return false
   if (message.role === 'system') return false
   return !isMine(message, relayAccount)
@@ -303,7 +296,7 @@ export function shouldCountUnread(message, relayAccount) {
  *
  * 用 JSON.stringify 而不是拼字符串：文本/文件名里出现分隔符也不会撞签名。
  */
-function contentSignature(message) {
+function contentSignature(message: Message): string {
   const attachments = Array.isArray(message.attachments) ? message.attachments : []
   const mentions = Array.isArray(message.mentions) ? message.mentions : []
   const sender = message.sender && typeof message.sender === 'object' ? message.sender : null
@@ -338,13 +331,15 @@ function contentSignature(message) {
  * 纯函数：不改入参数组、不改消息对象；返回新数组（元素仍是原对象引用）。
  * 非对象条目原样保留——清理重复不该顺手吞掉来路不明的数据。
  *
- * @param {object[]} messages 消息数组（顺序不限，按遍历顺序保留第一条）
- * @returns {{ kept: object[], removed: number }} kept = 新数组；removed = 删掉的条数
+ * @param messages 消息数组（顺序不限，按遍历顺序保留第一条）
+ * @returns kept = 新数组；removed = 删掉的条数
  */
-export function stripDuplicateMessages(messages) {
-  const kept = []
+export function stripDuplicateMessages<M extends Message>(
+  messages: readonly M[] | null | undefined,
+): { kept: M[]; removed: number } {
+  const kept: M[] = []
   if (!Array.isArray(messages)) return { kept, removed: 0 }
-  const seen = new Map() // dedupeKey -> Set<可见内容签名>
+  const seen = new Map<string, Set<string>>() // dedupeKey -> Set<可见内容签名>
   let removed = 0
   for (const message of messages) {
     if (!message || typeof message !== 'object') {

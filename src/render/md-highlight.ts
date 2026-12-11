@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // 代码块高亮：把 markdown.mjs 输出的 <pre class="md-code" data-lang="js"><code>…
 // 在懒加载 Prism 之后替换成高亮结果。
 //
@@ -10,9 +11,18 @@
 // 为什么选 Prism 而不是 highlight.js：agent 的围栏基本都带语言，按围栏语言只跑一种语法，
 // 低端 WebView 上比 hljs 的自动识别（每块试几十种语法）便宜得多。
 
-const PRISM_JS = new URL('./vendor/prism/prism.bundle.js', import.meta.url).href
-const PRISM_CSS = new URL('./vendor/prism/prism-light.css', import.meta.url).href
+const PRISM_JS = assetUrl('./vendor/prism/prism.bundle.js')
+const PRISM_CSS = assetUrl('./vendor/prism/prism-light.css')
 
+/**
+ * 资源 URL 基于页面文档解析：构建产物在 web/build/ 下，比源码深一层，
+ * 用 import.meta.url 会算到 web/build/vendor（不存在）。
+ * 非浏览器环境（单测）没有 document.baseURI，退回一个占位基址。
+ */
+function assetUrl(relative) {
+  const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : 'http://localhost/'
+  return new URL(relative, base).href
+}
 /**
  * 围栏语言别名 → Prism 语言名。
  * 值必须是 prism.bundle.js 里实际打包的语言（见 web/vendor/README.md）；空串表示“不处理”。

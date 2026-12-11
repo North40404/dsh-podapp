@@ -14,9 +14,9 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import test from 'node:test'
 
-import { hydrateCode, normalizeLang, PRISM_LANG_ALIASES } from '../web/md-highlight.mjs'
-import { collectMathTargets, hydrateMath } from '../web/md-math.mjs'
-import { hydrateRichContent } from '../web/md-hydrate.mjs'
+import { hydrateCode, normalizeLang, PRISM_LANG_ALIASES } from '../web/build/render/md-highlight.js'
+import { collectMathTargets, hydrateMath } from '../web/build/render/md-math.js'
+import { hydrateRichContent } from '../web/build/render/md-hydrate.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const require = createRequire(import.meta.url)

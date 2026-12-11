@@ -1,41 +1,22 @@
+# 干净优先：构建产物与本地工具链路径不进仓库
+web/build/
+build.local.json
+
 # 依赖
 node_modules/
-package-lock.json
 
-# Windows 壳：Electron 打包输出与下载的运行时
-shell-windows/dist/
+# 壳的构建产物 / 同步副本（由 scripts/build.mjs + 壳构建脚本生成）
 shell-windows/web/
+shell-windows/dist/
 shell-windows/boot.log
-
-# 安卓壳：Gradle 与构建产物
-.gradle/
-build/
 shell-android/app/build/
 shell-android/build/
-shell-android/local.properties
-shell-android/build.log
-shell-android/keystore.properties
-
-# 安卓：构建时用 ../web 生成的副本（不提交）
 shell-android/app/src/main/assets/web/
-
-# 签名材料（绝不提交）
+shell-android/local.properties
+shell-android/keystore.properties
 *.jks
 *.keystore
 
-# 安装包：发布走 GitHub Releases，不进源码仓库
-*.apk
-
-# 运行期产物
+# 测试/冒烟临时产物
+tmp/
 *.log
-
-# 编辑器 / 系统
-.idea/
-.vscode/
-.DS_Store
-Thumbs.db
-
-# 手工备份
-*.bak
-*.bak2
-*.orig

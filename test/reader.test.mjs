@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { READER_MAX_BYTES, buildReaderSrcdoc, decodeBase64Utf8 } from '../web/reader.mjs'
+import { READER_MAX_BYTES, buildReaderSrcdoc, decodeBase64Utf8 } from '../web/build/render/reader.js'
 
 const toBase64 = (text) => Buffer.from(String(text), 'utf8').toString('base64')
 

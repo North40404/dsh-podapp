@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createVoiceSession } from '../web/voice-session.mjs'
+import { createVoiceSession } from '../web/build/voice/voice-session.js'
 
 const IDLE = { recording: false, busy: false, startedAt: 0, chatId: '' }
 

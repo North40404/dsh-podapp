@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createRowBuilders } from '../web/message-rows.mjs'
+import { createRowBuilders } from '../web/build/app/components/message-rows.js'
 
 // ── 极简 fake DOM（带事件冒泡，能验证 stopPropagation）───────
 class FakeText {

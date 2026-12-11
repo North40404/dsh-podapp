@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // Pod App —— 聊天消息行 DOM 构建模块。
 //
 // 从 web/app.js（0.6.2 基线，2026-12-09）平移：
@@ -19,8 +20,8 @@
 //     `div.attach-file`（可读附件点击预览 + 右侧独立下载按钮），见 attachmentNodes()。
 // 实现要点：docs/聊天页增量渲染实现要点.md 第 5 节。
 
-import { hydrateRichContent } from './md-hydrate.mjs'
-import { SUMMARY_LIMIT, exceedsLimit, renderMarkdown, sliceChars } from './markdown.mjs'
+import { hydrateRichContent } from '../../render/md-hydrate.js'
+import { SUMMARY_LIMIT, exceedsLimit, renderMarkdown, sliceChars } from '../../render/markdown.js'
 
 /**
  * 创建消息行构建器。
@@ -49,6 +50,8 @@ import { SUMMARY_LIMIT, exceedsLimit, renderMarkdown, sliceChars } from './markd
  *                                         不传时卡片主体仍走下载（与旧版一致）。
  *   onRequestDownload(attachment, run)    不可预览文件被点主体时的「是否下载」确认回调；
  *                                         不传时直接下载（旧行为）。
+ *   onSaveToDrive(attachment)             聊天附件「保存到网盘」回调（协议 3，服务端 import）；
+ *                                         不传时不挂长按/右键菜单、图片查看器也不出云朵按钮（旧行为）。
  *
  * 注意：实现要点第 5 节 deps 列表里的 fmtTime 本模块并不使用——现有消息行 DOM 没有时间标签。
  *
@@ -86,6 +89,9 @@ export function createRowBuilders(deps = {}) {
   const onPreviewFile = typeof deps.onPreviewFile === 'function' ? deps.onPreviewFile : null
   // 可选：不可预览文件点击主体时先弹「是否下载」；不传时直接下载（向后兼容）。
   const onRequestDownload = typeof deps.onRequestDownload === 'function' ? deps.onRequestDownload : null
+  // 可选：聊天附件「保存到网盘」（协议 3）。不传时保持旧行为：
+  // 不挂长按/右键监听、点图片查看器也不出云朵按钮（旧测试/旧调用方零改动）。
+  const onSaveToDrive = typeof deps.onSaveToDrive === 'function' ? deps.onSaveToDrive : null
 
   // ── 判定小工具（只读状态，不碰 DOM）────────────────────────────
 
@@ -118,6 +124,68 @@ export function createRowBuilders(deps = {}) {
     }
     if (typeof getDisplay === 'function') return getDisplay(contact)
     return { typing: true, avatars: true }
+  }
+
+  // ── 图片懒加载（0.8.5 / 内存优化 B2）──────────────────────────
+  //
+  // 旧行为：图片行一创建就 img.src = 服务端直链，同时又 fetch 一次换成 objectURL
+  // （双下载 + 双解码峰值）。现在：只有图片进入视口附近才解析一次（有本地副本直接命中），
+  // 失败才回退服务端直链。行被卸载/替换时由 chat-view 调 releaseLazyImages 取消观察，
+  // 避免 IntersectionObserver 持有已移除的节点。
+  const lazyImageTasks = new WeakMap()
+  let imageObserver = null
+
+  function ensureImageObserver() {
+    if (imageObserver) return imageObserver
+    if (typeof IntersectionObserver !== 'function') return null
+    imageObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue
+        const task = lazyImageTasks.get(entry.target)
+        lazyImageTasks.delete(entry.target)
+        imageObserver.unobserve(entry.target)
+        if (typeof task === 'function') task()
+      }
+    }, { rootMargin: '400px 0px' })
+    return imageObserver
+  }
+
+  /** 行节点被卸载/替换时调用：取消该节点内所有待加载图片的观察。 */
+  function releaseLazyImages(rootNode) {
+    if (!rootNode || !imageObserver) return
+    const holders = []
+    if (rootNode.classList && rootNode.classList.contains('attach-image')) holders.push(rootNode)
+    if (typeof rootNode.querySelectorAll === 'function') {
+      for (const node of rootNode.querySelectorAll('.attach-image')) holders.push(node)
+    }
+    for (const holder of holders) {
+      if (!lazyImageTasks.has(holder)) continue
+      imageObserver.unobserve(holder)
+      lazyImageTasks.delete(holder)
+    }
+  }
+
+  /** 真正加载一张图：优先本地副本（对象 URL），失败才回退服务端直链；全程只请求一次。 */
+  async function loadImage(img, attachment, persist) {
+    const fallback = fileUrl(attachment)
+    try {
+      const localUrl = await resolveFileUrl(attachment.id, attachment, { auto: persist })
+      img.src = localUrl || fallback
+    } catch {
+      img.src = fallback
+    }
+  }
+
+  function scheduleImageLoad(holder, img, attachment, persist) {
+    const task = () => { void loadImage(img, attachment, persist) }
+    const observer = ensureImageObserver()
+    if (!observer) {
+      // 老内核/测试环境没有 IntersectionObserver：退回立即加载（行为与旧版一致）
+      task()
+      return
+    }
+    lazyImageTasks.set(holder, task)
+    observer.observe(holder)
   }
 
   // ── 语音气泡 ───────────────────────────────────────────────────
@@ -200,7 +268,10 @@ export function createRowBuilders(deps = {}) {
       sync()
     })
 
-    return makeNode('div', { class: 'voice-bubble' }, button, bar, label, audio)
+    const bubble = makeNode('div', { class: 'voice-bubble' }, button, bar, label, audio)
+    // 长按语音气泡 500ms / 右键 →「保存到网盘」（不加常驻按钮，见 bindAttachmentMenu）
+    bindAttachmentMenu(bubble, attachment)
+    return bubble
   }
 
   // ── 附件 ───────────────────────────────────────────────────────
@@ -253,6 +324,150 @@ export function createRowBuilders(deps = {}) {
       svgNode('path', { d: 'M5 20h14' }))
   }
 
+  /**
+   * 云朵图标：平底、三团圆润弧线（左小丘 / 中间上峰 / 右侧大丘），单线描边、不填充。
+   *
+   * 与 app.js TOOL_ICONS.cloud 同一枚路径（这里不能 import main.ts，所以本地重画一份）：
+   * 24×24 viewBox、2px 描边、currentColor、圆角端点。用于「保存到网盘」菜单项。
+   */
+  function cloudIcon() {
+    return svgNode('svg', {
+      viewBox: '0 0 24 24',
+      width: '18',
+      height: '18',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    },
+      svgNode('path', { d: 'M7 18A3 3 0 0 1 6.52 12.04A5.5 5.5 0 0 1 16.29 9.06A4.5 4.5 0 1 1 17 18Z' }))
+  }
+
+  // ── 聊天附件「保存到网盘」长按/右键菜单 ─────────────────────────
+  //
+  // 方案 §5.3：不加常驻按钮，用 IM 通用的长按（移动端 500ms）/右键（桌面端）承载。
+  // 菜单从按下位置附近弹出；长按触发后抑制随后的 click，避免同时触发卡片预览/下载。
+  // onSaveToDrive 未注入时这里完全不挂监听（旧测试只断言结构，不受影响）。
+  let saveMenuEl = null
+  let saveMenuNode = null
+
+  function closeSaveMenu() {
+    if (saveMenuNode && saveMenuNode.classList && typeof saveMenuNode.classList.remove === 'function') {
+      saveMenuNode.classList.remove('attach-menu-pressed')
+    }
+    saveMenuNode = null
+    if (!saveMenuEl) return false
+    saveMenuEl.remove()
+    saveMenuEl = null
+    return true
+  }
+
+  /** 弹出「保存到网盘 / 取消」小菜单；没有 document（单测环境）时安全跳过。 */
+  function showAttachmentMenu(attachment, node, x, y) {
+    closeSaveMenu()
+    if (typeof document === 'undefined' || !document.body) return
+    saveMenuNode = node
+    if (node && node.classList && typeof node.classList.add === 'function') {
+      node.classList.add('attach-menu-pressed')
+    }
+    const overlay = makeNode('div', { class: 'attach-menu-overlay' })
+    const menu = makeNode('div', { class: 'attach-menu', role: 'menu' })
+    const saveBtn = makeNode('button', { class: 'attach-menu-item', type: 'button', role: 'menuitem' },
+      cloudIcon(), makeNode('span', { text: '保存到网盘' }))
+    const cancelBtn = makeNode('button', { class: 'attach-menu-item', type: 'button', role: 'menuitem' },
+      makeNode('span', { text: '取消' }))
+    saveBtn.addEventListener('click', (event) => {
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+      closeSaveMenu()
+      try {
+        onSaveToDrive(attachment)
+      } catch {
+        // 回调里的失败由 app 侧提示，这里只保证菜单已关
+      }
+    })
+    cancelBtn.addEventListener('click', () => closeSaveMenu())
+    menu.addEventListener('click', (event) => {
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
+    })
+    overlay.addEventListener('click', () => closeSaveMenu())
+    menu.append(saveBtn, cancelBtn)
+    overlay.append(menu)
+    document.body.append(overlay)
+    saveMenuEl = overlay
+    // 从按下位置附近弹出：左上方对齐按下点，越界时向内收（窗口尺寸拿不到就不收）
+    try {
+      const vw = typeof window !== 'undefined' && Number(window.innerWidth) ? Number(window.innerWidth) : 0
+      const vh = typeof window !== 'undefined' && Number(window.innerHeight) ? Number(window.innerHeight) : 0
+      const width = 168
+      const height = 44 * 2 + 8
+      let left = Math.max(8, Number(x) || 0)
+      let top = Math.max(8, Number(y) || 0)
+      if (vw > 0) left = Math.min(left, Math.max(8, vw - width - 8))
+      if (vh > 0) top = Math.min(top, Math.max(8, vh - height - 8))
+      menu.style.position = 'fixed'
+      menu.style.left = `${Math.round(left)}px`
+      menu.style.top = `${Math.round(top)}px`
+      menu.style.minWidth = `${width}px`
+    } catch {
+      // 定位失败也不影响菜单可用
+    }
+  }
+
+  /**
+   * 给一个附件节点挂长按 500ms / 右键菜单。
+   *
+   * 长按后的点击抑制必须**先于**节点自己的 click 监听注册（capture=true），
+   * 否则卡片会先走预览/下载；这里用 stopImmediatePropagation 连本节点后续监听一起拦下。
+   */
+  function bindAttachmentMenu(node, attachment) {
+    if (!onSaveToDrive || !node || typeof node.addEventListener !== 'function') return
+    const longPressMs = 500
+    let timer = null
+    let suppressClick = false
+    let startX = 0
+    let startY = 0
+    const cancelTimer = () => {
+      if (timer === null) return
+      clearTimeout(timer)
+      timer = null
+    }
+    node.addEventListener('pointerdown', (event) => {
+      // 鼠标只认左键（右键交给 contextmenu）；触摸/笔都算长按
+      if (event && event.pointerType === 'mouse' && Number(event.button) !== 0) return
+      cancelTimer()
+      // 新的按下 = 新的一次交互：清掉上一次长按留下的抑制标记
+      suppressClick = false
+      startX = Number(event?.clientX) || 0
+      startY = Number(event?.clientY) || 0
+      timer = setTimeout(() => {
+        timer = null
+        suppressClick = true
+        showAttachmentMenu(attachment, node, startX, startY)
+      }, longPressMs)
+    })
+    node.addEventListener('pointerup', cancelTimer)
+    node.addEventListener('pointercancel', cancelTimer)
+    node.addEventListener('pointerleave', cancelTimer)
+    node.addEventListener('contextmenu', (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault()
+      cancelTimer()
+      suppressClick = true
+      showAttachmentMenu(attachment, node, Number(event?.clientX) || startX, Number(event?.clientY) || startY)
+    })
+    node.addEventListener('click', (event) => {
+      if (!suppressClick) return
+      suppressClick = false
+      cancelTimer()
+      if (!event) return
+      // capture 阶段拦下本节点后面的卡片/播放按钮监听
+      if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation()
+      if (typeof event.stopPropagation === 'function') event.stopPropagation()
+      if (typeof event.preventDefault === 'function') event.preventDefault()
+    }, true)
+  }
+
   /** 把一条消息里的附件渲染成节点：图片内联（含 GIF，浏览器原生播放），其它是文件卡片。 */
   function attachmentNodes(attachments, persist = true) {
     const list = Array.isArray(attachments) ? attachments : []
@@ -263,20 +478,32 @@ export function createRowBuilders(deps = {}) {
       if (mime.startsWith('audio/')) return voiceBubble(attachment)
       const isImage = mime.startsWith('image/')
       if (isImage) {
-        const img = makeNode('img', { alt: attachment.name ?? '', loading: 'lazy' })
-        // 先给一个服务端直链兜底，再异步换成已保存到本地的副本
-        img.src = url
-        void resolveFileUrl(attachment.id, attachment, { auto: persist }).then((localUrl) => {
-          if (localUrl) img.src = localUrl
-        })
+        const img = makeNode('img', { alt: attachment.name ?? '', loading: 'lazy', decoding: 'async' })
         // 不用 <a href>：WebView 里那是一次页面导航（历史多一页、返回键会重载 SPA），
         // 而且 target=_blank 在 WebView 里打不开。改成应用内预览层，返回键也能分层处理。
-        img.classList.add('zoomable')
+        if (img.classList) img.classList.add('zoomable')
         const holder = makeNode('div', { class: 'attach-image' }, img)
         holder.addEventListener('click', (event) => {
           event.preventDefault()
-          openImageViewer(img.currentSrc || img.src, attachment.name ?? '')
+          const current = img.currentSrc || img.src
+          if (current) {
+            // 第三参 attachment：图片查看器顶栏据此出「保存到网盘」云朵按钮
+            openImageViewer(current, attachment.name ?? '', attachment)
+            return
+          }
+          // 图片还没进视口/没加载完：先解析一次再打开预览（auto=false = 用户明确要看，存本地）
+          void resolveFileUrl(attachment.id, attachment, { auto: false })
+            .then((localUrl) => {
+              const src = localUrl || fileUrl(attachment)
+              if (src) openImageViewer(src, attachment.name ?? '', attachment)
+            })
+            .catch(() => {
+              const src = fileUrl(attachment)
+              if (src) openImageViewer(src, attachment.name ?? '', attachment)
+            })
         })
+        // 懒加载：进入视口附近才解析（不再先赋服务端直链，避免双下载/双解码）
+        scheduleImageLoad(holder, img, attachment, persist)
         return holder
       }
       const readable = isReadableAttachment(attachment)
@@ -325,6 +552,9 @@ export function createRowBuilders(deps = {}) {
           makeNode('div', { class: 'attach-name', text: attachment.name ?? '文件' }),
           makeNode('div', { class: 'attach-size', text: fmtSize(attachment.size) })),
         downloadBtn)
+      // 长按 500ms / 右键 →「保存到网盘」；必须先于下面的卡片 click 注册，
+      // 长按后的本次 click 才会被抑制（不触发预览/下载）
+      bindAttachmentMenu(card, attachment)
       card.addEventListener('click', (event) => {
         if (event && event.target === downloadBtn) return
         if (event && typeof event.preventDefault === 'function') event.preventDefault()
@@ -497,5 +727,7 @@ export function createRowBuilders(deps = {}) {
     voiceBubble,
     attachmentNodes,
     bubbleNodes,
+    /** 行节点被卸载/替换时调用，取消该节点内待加载图片的 IntersectionObserver 观察 */
+    releaseLazyImages,
   }
 }

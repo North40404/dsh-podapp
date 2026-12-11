@@ -16,7 +16,7 @@ import {
   sortMessages,
   stripDuplicateMessages,
   stripTransient,
-} from '../web/messages.mjs'
+} from '../web/build/core/messages/messages.js'
 
 /** 服务端消息（私聊）：没有 sender，归属看 role。 */
 const serverMsg = (seq, at = seq * 1000, extra = {}) => ({

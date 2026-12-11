@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { nodeKey } from '../web/messages.mjs'
+import { nodeKey } from '../web/build/core/messages/messages.js'
 import {
   isNearBottom,
   olderFromMemory,
   pageExhausted,
   trimProtected,
   windowStart,
-} from '../web/chat-window.mjs'
+} from '../web/build/core/messages/chat-window.js'
 
 /** 造 n 条升序消息（chatId=c1，seq 从 1 开始，at 随 seq 递增）。 */
 const makeMessages = (count, chatId = 'c1') =>

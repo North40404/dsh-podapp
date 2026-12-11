@@ -9,7 +9,7 @@ import {
   exceedsLimit,
   renderMarkdown,
   sliceChars,
-} from '../web/markdown.mjs'
+} from '../web/build/render/markdown.js'
 
 // ── 安全：转义 ─────────────────────────────────────────────
 

@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // Pod App —— 网页版界面。
 //
 // 与桥接的唯一契约是《Pod 桥接协议 v1》：
@@ -29,14 +30,17 @@ const LS = {
 }
 
 const TYPING_TIMEOUT_MS = 15_000
-import { archiveKey, pickOlder } from './archive.mjs'
-import { createChatView } from './chat-view.mjs'
-import { olderFromMemory, pageExhausted, trimProtected } from './chat-window.mjs'
-import { cspViolationEntry, formatCspViolations, pushCspViolation } from './csp-report.mjs'
-import { createRowBuilders } from './message-rows.mjs'
-import { renderMarkdown } from './markdown.mjs'
-import { hydrateRichContent } from './md-hydrate.mjs'
-import { READER_MAX_BYTES, buildReaderSrcdoc, decodeBase64Utf8 } from './reader.mjs'
+import { archiveKey, pickOlder } from './core/store/archive.js'
+import { DriveApiError, createDriveClient } from './core/drive/client.js'
+import { createChatView } from './app/components/chat-view.js'
+import { olderFromMemory, pageExhausted, trimProtected } from './core/messages/chat-window.js'
+import { cspViolationEntry, formatCspViolations, pushCspViolation } from './diagnostics/csp-report.js'
+import { cacheBytes, parseLimit, planEvictions } from './core/files/url-cache.js'
+import { collectMemory } from './diagnostics/memory.js'
+import { createRowBuilders } from './app/components/message-rows.js'
+import { renderMarkdown } from './render/markdown.js'
+import { hydrateRichContent } from './render/md-hydrate.js'
+import { READER_MAX_BYTES, buildReaderSrcdoc, decodeBase64Utf8 } from './render/reader.js'
 import {
   compareMessages,
   dedupeKey,
@@ -50,8 +54,8 @@ import {
   shouldCountUnread,
   stripDuplicateMessages,
   stripTransient,
-} from './messages.mjs'
-import { createVoiceSession } from './voice-session.mjs'
+} from './core/messages/messages.js'
+import { createVoiceSession } from './voice/voice-session.js'
 
 // 内存里最多保留多少条（超过就归档到 IndexedDB）
 // 调试旋钮：localStorage['pod.debug.maxMessages'] 改成小值就能在几十条时验证归档
@@ -104,6 +108,8 @@ const state = {
   relayAccount: read('pod.relayAccount') || '',
   /** 中继服务器名（从 /info 读，登录页用来确认连对了服务器） */
   serverName: '',
+  /** 中继协议版本（从 /info.protocol 读；0 = 还不知道，网盘 tab 未知时先显示） */
+  serverProtocol: 0,
   /** 已经查询过服务器名的地址，避免每次 render 都请求 */
   serverNameFor: '',
   /**
@@ -177,12 +183,47 @@ const state = {
   inviteOpen: '',
   /** 上传中提示 */
   uploading: false,
+  /**
+   * 网盘页缓存（协议 3）。
+   *
+   * render() 只按这份缓存同步重建，**不在渲染路径里发请求**；
+   * 异步结果回来后要么局部更新节点（搜索框不丢焦点），要么在下次 render 时自然生效。
+   * path 是进入文件夹的栈（面包屑），folderId 是当前层；根目录 folderId=null。
+   */
+  drive: {
+    /** 至少成功加载过一次 */
+    loaded: false,
+    /** 首屏/整页加载中 */
+    loading: false,
+    /** 滚动分页加载中 */
+    loadingMore: false,
+    /** 上传中（串行上传期间置位，防止重复进上传流程） */
+    uploading: false,
+    /** 下次进入网盘 tab 需要重新拉第一页（tab 切换/登录切换时置位） */
+    needsRefresh: true,
+    /** 当前文件夹 id；null = 根目录 */
+    folderId: null,
+    /** 面包屑：进入过的文件夹（不含根） */
+    path: [],
+    folders: [],
+    files: [],
+    usage: { used: 0, quota: 0 },
+    /** 下一页游标；null = 没有更多 */
+    cursor: null,
+    /** 服务端搜索词（防抖后） */
+    query: '',
+    /** 列表滚动位置：网盘页是整页重建的，render 前后靠它恢复（别一动就弹回顶部） */
+    scrollTop: 0,
+    /** 页内提示（上传/删除结果，不触发整页 render） */
+    status: '',
+    error: '',
+  },
   /** 安卓原生桥是否可用 */
   nativeFs: false,
   /** 桌面壳的本机文件接口是否可用 */
   localFs: false,
   localFsDir: '',
-  /** 文件 id -> objectURL（内存映射，重绘不重复建） */
+  /** 文件 id -> objectURL 缓存（0.8.3 起带数量/字节上限与 LRU 淘汰，见文件缓存函数区） */
   fileUrls: {},
   /** 文件策略：{ autoSaveMB, fileLibLimitMB } */
   localSettings: parse(read('pod.localSettings'), null) ?? { autoSaveMB: 10, fileLibLimitMB: 0 },
@@ -219,6 +260,13 @@ const state = {
     dedupeRemoved: 0,
     // CSP 违规记录：启动时注册的违规监听写入，只保留最近 20 条（见 csp-report.mjs）
     cspViolations: [],
+    // 文件 objectURL 缓存：本轮 revoke 过的条数 / 最近一次释放原因（诊断 __podMem 用）
+    fileUrlEvicted: 0,
+    lastFileUrlRelease: '',
+    // B4：离开/退后台收缩计数与最近一次结果（诊断页显示）
+    shrinkCount: 0,
+    shrinkRowsLast: 0,
+    shrinkReasonLast: '',
   },
 }
 
@@ -331,6 +379,11 @@ const TOOL_ICONS = {
   // 录音中：实心方块，表示"再点一下结束"
   stop: [
     ['rect', { x: 7, y: 7, width: 10, height: 10, rx: 2, fill: 'currentColor', stroke: 'none' }],
+  ],
+  // 网盘云朵：平底、三团圆润弧线（左小丘 / 中间上峰 / 右侧大丘），单线描边、不填充。
+  // 三段圆弧是同一枚图标，用于「网盘文件」入口、picker、图片查看器与「保存到网盘」菜单。
+  cloud: [
+    ['path', { d: 'M7 18A3 3 0 0 1 6.52 12.04A5.5 5.5 0 0 1 16.29 9.06A4.5 4.5 0 1 1 17 18Z' }],
   ],
 }
 
@@ -587,12 +640,127 @@ function openFileDb() {
   })
 }
 
+// ── 文件 objectURL 缓存（0.8.3 / 内存优化 A1）──────────────
+//
+// state.fileUrls: id -> { id, url, size, usedAt }
+// 背景：objectURL 会把 Blob 锁在内存里；旧实现只增不减（只有清空文件库才 revoke），
+// 图片多的会话会持续涨。现在加数量/字节上限（LRU 淘汰 + revoke），并用"当前文档里
+// 仍被 img/audio/video 引用的 URL"做 pinned 保护、最近 30 秒用过的给空闲保护期，
+// 避免刚显示/正在加载的图被 revoke 后裂图。
+//
+// 调试键（localStorage）：pod.debug.fileUrlMaxCount / pod.debug.fileUrlMaxBytes，0 = 不限制。
+const FILE_URL_MAX_COUNT = parseLimit(read('pod.debug.fileUrlMaxCount'), 24)
+const FILE_URL_MAX_BYTES = parseLimit(read('pod.debug.fileUrlMaxBytes'), 24 * 1024 * 1024)
+/** 最近多少毫秒内用过的 objectURL 不淘汰（保护正在加载/刚显示的图）。 */
+const FILE_URL_IDLE_MS = 30_000
+/** id -> 正在解析的 Promise：同一文件并发 resolve 只下载/保存一次。 */
+const fileUrlInflight = new Map()
+
+/** 缓存里的全部条目（统计/淘汰用）。 */
+function fileUrlEntries() {
+  return Object.values(state.fileUrls)
+}
+
+/** 诊断快照：文件缓存条目数 / 字节数 / 在途请求数。 */
+function fileUrlCacheStats() {
+  const entries = fileUrlEntries()
+  return {
+    cacheEntries: entries.length,
+    cacheBytes: cacheBytes(entries),
+    inflight: fileUrlInflight.size,
+  }
+}
+
+/** 当前文档里仍被 img/audio/video 引用的 objectURL：淘汰时必须跳过。 */
+function pinnedFileUrls() {
+  const pinned = new Set()
+  if (typeof document === 'undefined') return []
+  for (const node of document.querySelectorAll('img[src^="blob:"], audio[src^="blob:"], video[src^="blob:"]')) {
+    const src = String(node.src ?? '')
+    if (src) pinned.add(src)
+  }
+  return [...pinned]
+}
+
+/** 按上限淘汰缓存并 revoke；pinned / 空闲期内的条目不淘汰。 */
+function evictFileUrls() {
+  const plan = planEvictions(fileUrlEntries(), {
+    maxCount: FILE_URL_MAX_COUNT,
+    maxBytes: FILE_URL_MAX_BYTES,
+    pinned: pinnedFileUrls(),
+    idleMs: FILE_URL_IDLE_MS,
+    now: Date.now(),
+  })
+  for (const entry of plan.evicted) {
+    delete state.fileUrls[entry.id]
+    try {
+      URL.revokeObjectURL(entry.url)
+    } catch {
+      // URL 已释放/不是合法 URL：忽略
+    }
+    state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
+  }
+}
+
+/** 记一条 objectURL；同 id 的旧 URL 先 revoke，再按上限淘汰。 */
+function rememberFileUrl(id, url, size) {
+  const key = String(id ?? '')
+  if (!key) return url
+  const old = state.fileUrls[key]
+  state.fileUrls[key] = { id: key, url, size: Number(size) || 0, usedAt: Date.now() }
+  if (old && old.url && old.url !== url) {
+    try {
+      URL.revokeObjectURL(old.url)
+    } catch {
+      // 同上
+    }
+  }
+  evictFileUrls()
+  return url
+}
+
+/** 取未过期的 objectURL；命中时刷新 usedAt（LRU）。 */
+function fileUrlOf(id) {
+  const entry = state.fileUrls[id]
+  if (!entry) return ''
+  entry.usedAt = Date.now()
+  return entry.url
+}
+
+/** 主动释放一条缓存（保存/删除等场景），并 revoke。 */
+function releaseFileUrl(id, reason) {
+  const entry = state.fileUrls[id]
+  if (!entry) return
+  delete state.fileUrls[id]
+  try {
+    URL.revokeObjectURL(entry.url)
+  } catch {
+    // 同上
+  }
+  state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
+  if (reason) state.debug.lastFileUrlRelease = `${reason}:${id}`
+}
+
+/** 清空全部缓存（清空文件库/退出登录时）。 */
+function releaseAllFileUrls(reason) {
+  for (const entry of fileUrlEntries()) {
+    delete state.fileUrls[entry.id]
+    try {
+      URL.revokeObjectURL(entry.url)
+    } catch {
+      // 同上
+    }
+    state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
+  }
+  if (reason) state.debug.lastFileUrlRelease = String(reason)
+}
+
 /** 存一份文件。meta: { name, mime, size } */
 async function saveClientFile(id, blob, meta) {
   const native = nativeFs()
   if (native) {
     const saved = native.saveFile(id, meta?.name ?? '', meta?.mime ?? blob.type, await blobToBase64(blob))
-    delete state.fileUrls[id]
+    releaseFileUrl(id, 'resave')
     if (saved < 0) throw new Error('本机保存失败')
     return
   }
@@ -601,7 +769,7 @@ async function saveClientFile(id, blob, meta) {
       method: 'POST',
       body: blob,
     })
-    delete state.fileUrls[id]
+    releaseFileUrl(id, 'resave')
     if (!res.ok) throw new Error(`本机保存失败：${res.status}`)
     return
   }
@@ -620,7 +788,7 @@ async function saveClientFile(id, blob, meta) {
     tx.onerror = () => reject(tx.error)
   })
   db.close()
-  delete state.fileUrls[id]
+  releaseFileUrl(id, 'resave')
 }
 
 async function getClientFile(id) {
@@ -679,14 +847,12 @@ async function clearClientFiles() {
   const native = nativeFs()
   if (native) {
     native.clearFiles()
-    for (const url of Object.values(state.fileUrls)) URL.revokeObjectURL(url)
-    state.fileUrls = {}
+    releaseAllFileUrls('clear')
     return
   }
   if (localFsOn()) {
     await fetch(localUrl('/clear'), { method: 'POST' })
-    for (const url of Object.values(state.fileUrls)) URL.revokeObjectURL(url)
-    state.fileUrls = {}
+    releaseAllFileUrls('clear')
     return
   }
   const db = await openFileDb()
@@ -698,44 +864,51 @@ async function clearClientFiles() {
     tx.onerror = () => reject(tx.error)
   })
   db.close()
-  for (const url of Object.values(state.fileUrls)) URL.revokeObjectURL(url)
-  state.fileUrls = {}
+  releaseAllFileUrls('clear')
 }
 
-/**
- * 取文件的显示地址：先本地库，没有就下载并保存。
- * 返回 objectURL；失败返回 null（调用方回退到服务端直链）。
- */
 /**
  * 拿到可显示/可下载的 URL。
  *
  * auto=true（图片/视频预览）：只有 ≤ autoSaveLimit 的才存本地，避免自动下载大文件占空间。
  * auto=false（用户点了文件卡片）：**下载后一律存本地**——点击就是明确要它，
  * 存下来之后即使中继把文件删了（缓冲过期、消息被挤掉），本地副本还在。
+ *
+ * 0.8.3（内存优化 A1）：命中走 LRU 缓存；同一 id 并发只解析一次（in-flight 去重）；
+ * 一律经 rememberFileUrl 记账，超上限时淘汰旧 URL 并 revoke。
  */
 async function resolveFileUrl(id, meta, { auto = true } = {}) {
-  if (state.fileUrls[id]) return state.fileUrls[id]
-  const saved = await getClientFile(id).catch(() => null)
-  if (saved?.blob) {
-    const url = URL.createObjectURL(saved.blob)
-    state.fileUrls[id] = url
-    return url
-  }
-  try {
-    const res = await fetch(`${state.server}/files/${encodeURIComponent(id)}?token=${encodeURIComponent(state.token)}`)
-    if (!res.ok) return null
-    const blob = await res.blob()
-    // 小文件自动存；大文件只给临时 objectURL，等用户明确要下载时再落盘
-    const limit = autoSaveLimit()
-    const shouldSave = auto ? limit > 0 && blob.size <= limit : true
-    if (shouldSave) {
-      await saveClientFile(id, blob, { name: meta?.name, mime: meta?.mime })
+  const key = String(id ?? '')
+  if (!key) return null
+  const cached = fileUrlOf(key)
+  if (cached) return cached
+  const running = fileUrlInflight.get(key)
+  if (running) return running
+  const task = (async () => {
+    try {
+      const saved = await getClientFile(key).catch(() => null)
+      if (saved?.blob) {
+        return rememberFileUrl(key, URL.createObjectURL(saved.blob), saved.blob.size ?? saved.size)
+      }
+      const res = await fetch(`${state.server}/files/${encodeURIComponent(key)}?token=${encodeURIComponent(state.token)}`)
+      if (!res.ok) return null
+      const blob = await res.blob()
+      // 小文件自动存；大文件只给临时 objectURL，等用户明确要下载时再落盘
+      const limit = autoSaveLimit()
+      const shouldSave = auto ? limit > 0 && blob.size <= limit : true
+      if (shouldSave) {
+        await saveClientFile(key, blob, { name: meta?.name, mime: meta?.mime })
+      }
+      return rememberFileUrl(key, URL.createObjectURL(blob), blob.size)
+    } catch {
+      return null
     }
-    const url = URL.createObjectURL(blob)
-    state.fileUrls[id] = url
-    return url
-  } catch {
-    return null
+  })()
+  fileUrlInflight.set(key, task)
+  try {
+    return await task
+  } finally {
+    fileUrlInflight.delete(key)
   }
 }
 
@@ -750,6 +923,37 @@ async function listStickers() {
   })
   db.close()
   return rows.sort((a, b) => (a.addedAt ?? 0) - (b.addedAt ?? 0))
+}
+
+// ── 表情懒加载（0.8.3 / 内存优化 A2）────────────────────
+//
+// 以前启动时就把 IndexedDB 里的表情包整包读进 state.stickers，Blob 常驻整个会话。
+// 现在默认"打开面板才读、关闭面板释放"；pod.debug.stickersLazy=0 回退旧行为。
+const STICKERS_LAZY = read('pod.debug.stickersLazy') !== '0'
+let stickersLoadedFlag = false
+let stickersLoadingPromise = null
+
+/** 读表情包（只读一次）；并发调用共享同一个 Promise。 */
+async function ensureStickersLoaded() {
+  if (stickersLoadedFlag) return state.stickers
+  if (stickersLoadingPromise) return stickersLoadingPromise
+  stickersLoadingPromise = listStickers()
+    .then((rows) => {
+      state.stickers = rows
+      stickersLoadedFlag = true
+      return rows
+    })
+    .finally(() => {
+      stickersLoadingPromise = null
+    })
+  return stickersLoadingPromise
+}
+
+/** 关闭面板时释放表情 Blob（懒加载模式下；旧行为模式保留常驻）。 */
+function releaseStickers() {
+  if (!STICKERS_LAZY || !stickersLoadedFlag) return
+  state.stickers = []
+  stickersLoadedFlag = false
 }
 
 /**
@@ -787,6 +991,7 @@ async function addSticker(blob, name) {
   })
   db.close()
   state.stickers = await listStickers()
+  stickersLoadedFlag = true
   // 表情面板开着时只重建面板本身，不整页重建聊天页
   refreshChatSticker()
 }
@@ -801,6 +1006,7 @@ async function removeSticker(id) {
   })
   db.close()
   state.stickers = await listStickers()
+  stickersLoadedFlag = true
   // 表情面板开着时只重建面板本身，不整页重建聊天页
   refreshChatSticker()
 }
@@ -842,6 +1048,8 @@ async function sendSticker(sticker) {
     await sendText('', [{ id: body.id }])
     state.stickerPanel = false
     state.status = ''
+    // 表情已随消息发出，面板关闭：懒加载模式下释放常驻 Blob
+    releaseStickers()
   } catch (error) {
     state.status = `表情发送失败：${error.message}`
   }
@@ -1417,6 +1625,9 @@ async function relayLogin({ url, accountId, nickname, password, serverPassword, 
   state.server = base
   state.token = body.token
   state.relayAccount = body.accountId
+  // 换账号/换中继：网盘缓存与协议标记都作废，重新探测；探测完成前「网盘」tab 照旧可见
+  state.serverProtocol = 0
+  driveResetCache()
   write(LS.server, state.server)
   write(LS.token, state.token)
   write('pod.relayAccount', state.relayAccount)
@@ -1431,6 +1642,8 @@ async function relayLogin({ url, accountId, nickname, password, serverPassword, 
   }
   await connect()
   await refreshRelayContacts()
+  // /info 探测（服务器名 + 协议版本）：网盘 tab 的显示由协议版本决定
+  ensureServerName()
   return body
 }
 
@@ -1442,6 +1655,8 @@ function relayLogout() {
   destroyChatView()
   state.token = ''
   state.relayAccount = ''
+  state.serverProtocol = 0
+  driveResetCache()
   write(LS.token, '')
   write('pod.relayAccount', '')
   if (state.stream) {
@@ -2074,6 +2289,7 @@ function handleSseBlock(block) {
 const TAB_TITLE = {
   messages: '消息',
   contacts: '联系人',
+  drive: '网盘',
   moments: '动态',
   settings: '设置',
 }
@@ -2199,14 +2415,18 @@ function renderAuthGate() {
   const draft = state.relayDraft
   const register = state.relayMode === 'register'
 
-  // 查一下服务器名：登录前能确认自己连对了服务器（多台中继时有用）
+  // 查一下服务器名：登录前能确认自己连对了服务器（多台中继时有用）；
+  // 顺便记下 /info.protocol，登录后「网盘」tab 按它做协议门禁（< 3 隐藏）。
   if (draft.url && state.serverNameFor !== draft.url) {
     const target = draft.url.replace(/\/+$/, '')
     state.serverNameFor = target
     void fetch(`${target}/info`)
       .then((res) => res.json())
       .then((body) => {
-        if (body?.name && state.serverNameFor === target) {
+        if (state.serverNameFor !== target) return
+        const protocol = Number(body?.protocol)
+        if (Number.isFinite(protocol) && protocol > 0) state.serverProtocol = protocol
+        if (body?.name) {
           state.serverName = String(body.name)
           render()
         }
@@ -2321,6 +2541,11 @@ function renderAuthGate() {
 function render() {
   // P0 度量：每次整页路由重建记一次，诊断页用来对比改造前后的重建次数。
   state.debug.renders += 1
+  // 网盘页是整页重建的：重建前记下滚动位置，建好后由 renderDrivePage 恢复。
+  // 否则后台来一条消息触发 render，正在翻的网盘列表就会弹回顶部。
+  if (state.tab === 'drive' && state.view === 'list' && el.view) {
+    state.drive.scrollTop = el.view.scrollTop
+  }
   // 未登录 = 整屏登录页（像 QQ）；登录后才有 tab 和顶栏
   if (!state.token) {
     if (el.tabs) el.tabs.hidden = true
@@ -2341,7 +2566,7 @@ function render() {
   // 聊天页的顶栏代表"这个对话"：显示 agent 的名称与头像，并提供返回
   const inChat = state.view === 'chat'
   // 会话设置页也用聊天页的顶栏（返回 + 标题），但不显示右上角菜单
-  const canBack = inChat || state.view === 'chat-settings' || state.view === 'group-create' || state.view === 'group-files'
+  const canBack = inChat || state.view === 'chat-settings' || state.view === 'group-create'
   el.view.classList.toggle('no-pad', inChat)
   if (el.back) el.back.hidden = !canBack
   if (el.menu) el.menu.hidden = !inChat
@@ -2364,6 +2589,9 @@ function render() {
   }
   for (const button of el.tabs.querySelectorAll('.tab')) {
     button.classList.toggle('active', button.dataset.tab === state.tab)
+    // 协议门禁：只有确认中继协议 < 3 才隐藏「网盘」；未知（0，探测失败/还没探测）先显示，
+    // 否则一次探测失败会把功能永久藏起来（方案 §7 的升级顺序也依赖这一点）。
+    if (button.dataset.tab === 'drive') button.hidden = !driveTabSupported()
   }
   // 聊天页走持久 DOM：在清空 el.view 之前交回 ChatView，不再整页重建（实现要点 8.1）
   if (state.view === 'chat') return renderChatView()
@@ -2373,12 +2601,12 @@ function render() {
 
   if (state.view === 'chat-settings') return renderChatSettings()
   if (state.view === 'group-create') return renderGroupCreate()
-  if (state.view === 'group-files') return renderGroupFiles()
   if (state.view === 'profile') return renderProfile()
   if (state.view === 'moment-edit') return renderMomentEditor()
 
   if (state.tab === 'messages') return renderMessages()
   if (state.tab === 'contacts') return renderContacts()
+  if (state.tab === 'drive') return renderDrivePage()
   if (state.tab === 'moments') return renderMoments()
   if (state.tab === 'settings') {
     return state.settingsCat ? renderSettingsCategory() : renderSettingsHome()
@@ -2498,20 +2726,76 @@ function fmtSize(bytes) {
   const value = Number(bytes) || 0
   if (value < 1024) return `${value} B`
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
-  return `${(value / 1024 / 1024).toFixed(1)} MB`
+  if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`
+  return `${(value / 1024 / 1024 / 1024).toFixed(1)} GB`
+}
+
+/**
+ * 网盘错误码 → 中文提示（统一入口，网盘页/分享/保存到网盘都走这里）。
+ *
+ * 码来自 core/drive/client.js 的 DriveApiError：中继业务码（quota_exceeded 等）、
+ * http_<status>、bad_response、network、not_configured（客户端兜底）。
+ * 不认识的服务端新码原样带上，方便定位。
+ */
+function driveErrorText(error) {
+  const isDriveError = error instanceof DriveApiError
+  const code = String(isDriveError ? error.code : error?.code ?? '')
+  switch (code) {
+    case 'quota_exceeded': return '网盘空间不足（已超出 1 GB 配额）'
+    case 'too_large': return '文件太大（单文件上限 100 MB）'
+    case 'not_found': return '文件不存在或已被删除'
+    case 'folder_not_found': return '文件夹不存在或已被删除'
+    case 'folder_cycle': return '不能移动到文件夹自身或它的子文件夹里'
+    case 'forbidden_owner': return '没有权限操作这个文件'
+    case 'source_not_found': return '文件已过期'
+    case 'source_forbidden': return '只能保存当前账号自己的聊天文件'
+    case 'invalid_name': return '文件名不合法'
+    case 'not_configured': return '请先登录中继'
+    case 'network': return '网络错误，请重试'
+    case 'bad_response': return '中继响应异常，请重试'
+    case 'http_404': return '中继还没有网盘接口（可能未升级到协议 3）'
+    case 'http_403': return '没有权限（登录可能已失效）'
+    case 'http_401': return '登录已失效，请重新登录'
+    default:
+      return code ? `操作失败（${code}）` : '操作失败，请重试'
+  }
 }
 
 // ── 图片预览层 ────────────────────────────────────────────────────────
 // 为什么不用新窗口/新页面：WebView 里那是导航，返回键会退回上一页并重载整个 SPA。
 let imageViewerEl = null
 
-/** 打开大图：点空白/关闭按钮/返回键都能退出；点图片切换 1x ↔ 2x。 */
-function openImageViewer(src, name = '') {
+/**
+ * 打开大图：点空白/关闭按钮/返回键都能退出；点图片切换 1x ↔ 2x。
+ *
+ * attachment 可选：传了才在顶栏（关闭按钮左侧）显示云朵按钮 =「保存到网盘」。
+ * 聊天里的图片保持原标题/类型不变，不新增常驻按钮（方案 §5.3）。
+ */
+function openImageViewer(src, name = '', attachment = null) {
   closeImageViewer()
   const image = makeNode('img', { class: 'viewer-image', src })
   const caption = makeNode('div', { class: 'viewer-caption', text: name })
   const close = makeNode('button', { class: 'viewer-close', text: '×' })
-  const overlay = makeNode('div', { class: 'image-viewer' }, image, close, caption)
+  const saveBtn =
+    attachment && attachment.id
+      ? makeNode(
+          'button',
+          {
+            class: 'viewer-cloud',
+            type: 'button',
+            title: '保存到网盘',
+            'aria-label': '保存到网盘',
+          },
+          iconNode('cloud', 20),
+        )
+      : null
+  if (saveBtn) {
+    saveBtn.addEventListener('click', (event) => {
+      event.stopPropagation()
+      void saveAttachmentToDrive(attachment)
+    })
+  }
+  const overlay = makeNode('div', { class: 'image-viewer' }, image, saveBtn, close, caption)
 
   let zoomed = false
   image.addEventListener('click', (event) => {
@@ -2843,6 +3127,8 @@ window.__podBack = () => {
     closeImageViewer()
     return true
   }
+  // 网盘相关浮层（动作菜单 / 聊天 + 菜单 / picker / 文件夹选择）优先关闭
+  if (closeDriveOverlays()) return true
   return navBack()
 }
 
@@ -3365,24 +3651,6 @@ function renderChatSettings() {
           )
         })()]
       : []),
-    // 云端群文件：独立一栏，放在成员与缓存之间
-    ...(contact.kind === 'group'
-      ? [makeNode('div', { class: 'section' },
-          makeNode('div', { class: 'label' }, '云端群文件'),
-          makeNode('div', { class: 'hint' }, '文件存在中继上，固定 30 天过期；不跟聊天消息条数走。'),
-          makeNode('div', { class: 'hint' }, '单文件 100 MB、单群 500 MB；群成员都能下载。'),
-          makeNode('div', { class: 'actions' },
-            makeNode('button', {
-              class: 'btn',
-              onclick: () => {
-                navPush()
-                state.view = 'group-files'
-                render()
-              },
-            }, '打开云端群文件'),
-          ),
-        )]
-      : []),
     // 显示开关：只影响渲染，不改消息本身，也不参与同步
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '显示'),
@@ -3534,127 +3802,1294 @@ async function createGroup(name, memberChatIds) {
   }
 }
 
-/** 云端群文件：列表 + 上传 + 下载 + 删除（不跟消息条数走，固定 30 天过期）。 */
-async function renderGroupFiles() {
-  const contact = activeContact()
-  if (!contact || contact.kind !== 'group') {
-    state.view = 'list'
-    render()
-    return
+// ── 网盘（协议 3）：网盘页 + 聊天入口 ───────────────────────────────
+//
+// 分工：core/drive/client.js 只管协议（URL/鉴权/分页/错误码），本区只管状态缓存与 DOM。
+// 方案 §5 的硬约束：
+//   · render() 只按 state.drive 缓存同步重建，**渲染路径里不发请求**（否则每次重绘都拉一次）；
+//   · 列表游标分页：首屏 50 条，滚动到底部再拉下一页并**增量 append**，不重建整页；
+//   · 聊天 picker 只在点「网盘文件」时加载，进聊天不预加载；
+//   · 聊天附件「保存到网盘」= 普通确认 + /drive/import（服务端复制），不发消息、不上传字节；
+//   · 协议 < 3 时隐藏网盘 tab，网盘页显示「中继未升级」空状态（未知时先放行）。
+// 为什么错误提示统一走 driveErrorText：上传/移动/分享/保存到网盘的失败码同源，
+// 分散写文案必然有地方漏翻成「操作失败」。
+
+const DRIVE_PAGE_SIZE = 50
+const DRIVE_UPLOAD_MAX_BYTES = 100 * 1024 * 1024
+
+const drive = createDriveClient({
+  getServer: () => state.server,
+  getAccount: () => state.relayAccount,
+  getToken: () => state.token,
+})
+
+// 网盘页当前挂着的节点（render 重建时整体换新；异步结果只更新这里的节点）
+let drivePageNodes = null
+/** 首屏加载代号：换目录/搜索时自增，旧请求回来直接丢弃（避免慢请求覆盖新目录） */
+let driveLoadToken = 0
+let driveStatusTimer = null
+/** 动作菜单 / 聊天 + 菜单 / 各 picker 的根节点（同一时刻只允许一个） */
+let driveMenuEl = null
+let chatAttachMenuEl = null
+let drivePickerEl = null
+let driveFolderPickerEl = null
+let driveContactPickerEl = null
+/** 弹层 Promise 的 resolver：返回键/被新弹层顶掉时也要 resolve（否则 await 永远悬着） */
+let driveFolderPickerResolve = null
+let driveContactPickerResolve = null
+
+/** 协议门禁：未知（0）先显示；只有确认 < 3 才隐藏「网盘」tab。 */
+function driveTabSupported() {
+  const protocol = Number(state.serverProtocol) || 0
+  return protocol === 0 || protocol >= 3
+}
+
+/** 协议已知且 < 3：网盘页只放空状态，不发任何 drive 请求。 */
+function driveProtocolBlocked() {
+  const protocol = Number(state.serverProtocol) || 0
+  return protocol > 0 && protocol < 3
+}
+
+/** 换账号/退出登录时清空网盘缓存（网盘按 accountId 隔离，不能串号）。 */
+function driveResetCache() {
+  state.drive = {
+    loaded: false,
+    loading: false,
+    loadingMore: false,
+    uploading: false,
+    needsRefresh: true,
+    folderId: null,
+    path: [],
+    folders: [],
+    files: [],
+    usage: { used: 0, quota: 0 },
+    cursor: null,
+    query: '',
+    scrollTop: 0,
+    status: '',
+    error: '',
   }
-  const groupId = contact.chatId
-  const base = `${state.server}/accounts/${encodeURIComponent(state.relayAccount)}/groups/${encodeURIComponent(groupId)}/files`
-  const box = makeNode('div', { class: 'section' },
-    makeNode('div', { class: 'label' }, '云端群文件'),
-    makeNode('div', { class: 'hint' }, '文件存在中继上，固定 30 天过期；不占消息条数额度。'),
-  )
-  el.view.append(box, makeNode('div', { class: 'status', text: state.status }))
-
-  const uploadBtn = makeNode('button', {
-    class: 'btn primary',
-    onclick: () => {
-      const picker = makeNode('input', { type: 'file', multiple: 'true', class: 'file-picker' })
-      picker.addEventListener('change', async () => {
-        const files = Array.from(picker.files ?? [])
-        picker.remove()
-        if (files.length === 0) return
-        for (const file of files) {
-          setStatus(`上传中：${file.name}`)
-          render()
-          try {
-            const res = await fetch(base, {
-              method: 'POST',
-              headers: {
-                authorization: `Bearer ${state.token}`,
-                'x-file-name': encodeURIComponent(file.name),
-                'content-type': file.type || 'application/octet-stream',
-              },
-              body: file,
-            })
-            const body = await res.json().catch(() => null)
-            if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
-          } catch (error) {
-            setStatus(`上传失败（${file.name}）：${error.message}`)
-            render()
-            return
-          }
-        }
-        setStatus('已上传')
-        render()
-      })
-      document.body.append(picker)
-      picker.click()
-    },
-  }, '上传文件')
-
-  let files = []
-  let usedBytes = 0
-  let quotaBytes = 0
-  try {
-    const res = await fetch(base, { headers: { authorization: `Bearer ${state.token}` } })
-    const body = await res.json().catch(() => null)
-    if (body?.ok) {
-      files = Array.isArray(body.files) ? body.files : []
-      usedBytes = Number(body.usedBytes) || 0
-      quotaBytes = Number(body.quotaBytes) || 0
-    } else {
-      box.append(makeNode('div', { class: 'hint' }, `读取失败：${body?.code ?? res.status}`))
-    }
-  } catch (error) {
-    box.append(makeNode('div', { class: 'hint' }, `读取失败：${error.message}`))
+  driveLoadToken += 1
+  if (driveStatusTimer) {
+    clearTimeout(driveStatusTimer)
+    driveStatusTimer = null
   }
+  if (state.tab === 'drive') render()
+}
 
-  box.append(
-    makeNode('div', { class: 'hint' },
-      quotaBytes > 0 ? `已用 ${fmtSize(usedBytes)} / ${fmtSize(quotaBytes)}` : `已用 ${fmtSize(usedBytes)}`),
-    makeNode('div', { class: 'actions' }, uploadBtn),
-  )
+/** 网盘页是否正挂着（局部更新前判断，页面切走就别再动这些节点）。 */
+function drivePageActive() {
+  return state.tab === 'drive' && state.view === 'list' && Boolean(drivePageNodes?.root)
+}
 
-  if (files.length === 0) {
-    box.append(makeNode('div', { class: 'hint' }, '还没有云端文件。'))
-    return
+/**
+ * 网盘页内提示（上传/删除结果）。
+ * 只改状态行，**不触发整页 render**——否则上传进度会把搜索框/滚动位置冲掉。
+ */
+function driveSetStatus(text, autoClearMs = 6000) {
+  const value = String(text ?? '')
+  state.drive.status = value
+  if (drivePageActive() && drivePageNodes?.status) drivePageNodes.status.textContent = value
+  if (driveStatusTimer) {
+    clearTimeout(driveStatusTimer)
+    driveStatusTimer = null
   }
-
-  for (const file of files) {
-    const url = `${base}/${encodeURIComponent(file.id)}?token=${encodeURIComponent(state.token)}`
-    box.append(
-      makeNode('div', { class: 'file-row' },
-        makeNode('div', { class: 'file-main' },
-          makeNode('div', { class: 'file-name', text: file.name || file.id }),
-          makeNode('div', { class: 'hint', text: `${fmtSize(file.size)} · ${expiryText(file.expiresAt)}` })),
-        makeNode('a', { class: 'btn tiny', href: url, download: file.name || 'file' }, '下载'),
-        makeNode('button', {
-          class: 'btn tiny',
-          onclick: async () => {
-            if (!confirm(`删除云端文件「${file.name || file.id}」？`)) return
-            try {
-              const res = await fetch(`${base}/${encodeURIComponent(file.id)}`, {
-                method: 'DELETE',
-                headers: { authorization: `Bearer ${state.token}` },
-              })
-              const body = await res.json().catch(() => null)
-              if (!res.ok || !body?.ok) throw new Error(body?.code ?? `HTTP ${res.status}`)
-              setStatus('已删除')
-              render()
-            } catch (error) {
-              setStatus(`删除失败：${error.message}`)
-              render()
-            }
-          },
-        }, '删除'),
-      ),
-    )
+  if (value && autoClearMs > 0) {
+    driveStatusTimer = setTimeout(() => {
+      driveStatusTimer = null
+      if (state.drive.status !== value) return
+      state.drive.status = ''
+      if (drivePageActive() && drivePageNodes?.status) drivePageNodes.status.textContent = ''
+    }, autoClearMs)
   }
 }
 
-/** 云端文件剩余时间：不足一天显示小时。 */
-function expiryText(expiresAt) {
-  const left = Number(expiresAt) - Date.now()
-  if (!Number.isFinite(left) || left <= 0) return '已过期'
-  const days = Math.floor(left / 86_400_000)
-  if (days >= 1) return `${days} 天后过期`
-  const hours = Math.max(1, Math.floor(left / 3_600_000))
-  return `${hours} 小时后过期`
+/**
+ * 应用内输入弹窗（替代 window.prompt）。
+ * 为什么不用原生：Android WebView 的 prompt 标题会显示 appassets 域名，观感差且无法定制。
+ * @returns {Promise<string|null>} 确定返回文本，取消/点背景返回 null
+ */
+function promptText(message, defaultValue = '') {
+  return new Promise((resolve) => {
+    const overlay = makeNode('div', { class: 'prompt-overlay' })
+    const input = makeNode('input', { class: 'prompt-input', type: 'text', value: String(defaultValue ?? '') })
+    let done = false
+    const finish = (value) => {
+      if (done) return
+      done = true
+      overlay.remove()
+      resolve(value)
+    }
+    const okBtn = makeNode('button', {
+      class: 'btn primary',
+      type: 'button',
+      onclick: () => finish(String(input.value ?? '')),
+    }, '确定')
+    const cancelBtn = makeNode('button', {
+      class: 'btn',
+      type: 'button',
+      onclick: () => finish(null),
+    }, '取消')
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') finish(String(input.value ?? ''))
+      else if (event.key === 'Escape') finish(null)
+    })
+    overlay.append(
+      makeNode('div', { class: 'prompt-box' },
+        makeNode('div', { class: 'prompt-title', text: message }),
+        input,
+        makeNode('div', { class: 'prompt-actions' }, cancelBtn, okBtn)),
+    )
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) finish(null)
+    })
+    document.body.append(overlay)
+    setTimeout(() => {
+      try {
+        input.focus()
+        input.select()
+      } catch {
+        // 聚焦失败不影响弹窗可用
+      }
+    }, 0)
+  })
+}
+
+/** 应用内普通确认（非 6 位数字）：删除文件/文件夹、保存到网盘用。返回 Promise<boolean>。 */
+function confirmAction(message) {
+  return new Promise((resolve) => {
+    const overlay = makeNode('div', { class: 'prompt-overlay' })
+    let done = false
+    const finish = (value) => {
+      if (done) return
+      done = true
+      overlay.remove()
+      resolve(value)
+    }
+    const okBtn = makeNode('button', {
+      class: 'btn primary',
+      type: 'button',
+      onclick: () => finish(true),
+    }, '确定')
+    const cancelBtn = makeNode('button', {
+      class: 'btn',
+      type: 'button',
+      onclick: () => finish(false),
+    }, '取消')
+    overlay.append(
+      makeNode('div', { class: 'prompt-box' },
+        makeNode('div', { class: 'prompt-title', text: message }),
+        makeNode('div', { class: 'prompt-actions' }, cancelBtn, okBtn)),
+    )
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) finish(false)
+    })
+    document.body.append(overlay)
+  })
+}
+
+function driveUsageLabel() {
+  const usage = state.drive.usage || { used: 0, quota: 0 }
+  const used = Number(usage.used) || 0
+  const quota = Number(usage.quota) || 0
+  // 首次加载完成前不显示 0 B/0 B（会被误读成"盘是空的"）
+  if (quota <= 0 && used <= 0 && !state.drive.loaded) return ''
+  return quota > 0 ? `已用 ${fmtSize(used)} / ${fmtSize(quota)}` : `已用 ${fmtSize(used)}`
+}
+
+/** 文件类型图标（与聊天附件卡片的 emoji 风格一致，不额外引图标库）。 */
+function driveFileIcon(mime) {
+  const value = String(mime || '')
+  if (value.startsWith('image/')) return '🖼️'
+  if (value.startsWith('audio/')) return '🎵'
+  if (value.startsWith('video/')) return '🎬'
+  if (value === 'application/pdf') return '📕'
+  if (value.startsWith('text/')) return '📝'
+  if (/zip|compressed|tar|rar|7z/i.test(value)) return '🗜️'
+  return '📄'
+}
+
+function driveDateText(ms) {
+  const value = Number(ms) || 0
+  return value > 0 ? fmtTime(value) : ''
+}
+
+/** 文件夹行的文件数：中继带了 fileCount 才显示，没带就整行省略（不瞎猜 0）。 */
+function driveFolderMeta(folder) {
+  const count = Number(folder?.fileCount)
+  return Number.isFinite(count) && count >= 0 ? `${count} 个文件` : ''
+}
+
+// ── 网盘页 ──────────────────────────────────────────────────────
+
+/**
+ * 网盘页（同步渲染，数据来自 state.drive 缓存）。
+ *
+ * 首次进入 / 切回 tab 时 needsRefresh=true → 异步拉第一页；异步回来后局部更新
+ * 面包屑/列表/用量，不重建整页（搜索框焦点与滚动位置都不受影响）。
+ */
+function renderDrivePage() {
+  const page = makeNode('div', { class: 'drive-page' })
+  el.view.append(page)
+  drivePageNodes = { root: page, usage: null, crumb: null, list: null, status: null, search: null }
+
+  if (driveProtocolBlocked()) {
+    page.append(
+      makeNode('div', { class: 'drive-empty' },
+        makeNode('div', { class: 'drive-empty-icon', text: '☁' }),
+        makeNode('div', { class: 'empty', text: '中继未升级到协议 3' }),
+        makeNode('div', { class: 'hint' }, '网盘需要中继 0.2.0（协议 3）及以上版本；升级中继后重新打开这个页面。')),
+    )
+    return
+  }
+
+  // 隐藏的文件选择器：必须挂在本页文档里，change 才会触发
+  const uploadInput = makeNode('input', { type: 'file', multiple: 'true', class: 'file-picker' })
+  uploadInput.addEventListener('change', () => {
+    const files = Array.from(uploadInput.files ?? [])
+    uploadInput.value = ''
+    void driveUploadFiles(files)
+  })
+  const uploadBtn = makeNode('button', { class: 'btn primary', type: 'button', onclick: () => uploadInput.click() }, '上传')
+  const newFolderBtn = makeNode('button', { class: 'btn', type: 'button', onclick: () => void driveCreateFolder() }, '新建文件夹')
+  const usageNode = makeNode('span', { class: 'drive-usage', text: '' })
+  const toolbar = makeNode('div', { class: 'drive-toolbar' }, uploadBtn, newFolderBtn, usageNode)
+  const crumb = makeNode('div', { class: 'drive-crumb' })
+  const searchInput = makeNode('input', {
+    type: 'search',
+    class: 'drive-search',
+    placeholder: '搜索网盘文件',
+    value: state.drive.query,
+  })
+  let searchTimer = null
+  searchInput.addEventListener('input', () => {
+    if (searchTimer) clearTimeout(searchTimer)
+    const value = String(searchInput.value ?? '')
+    searchTimer = setTimeout(() => {
+      searchTimer = null
+      if (!drivePageActive()) return
+      state.drive.query = value.trim()
+      void driveLoadFirstPage({ resetScroll: true })
+    }, 300)
+  })
+  const list = makeNode('div', { class: 'drive-list' })
+  const status = makeNode('div', { class: 'status drive-status', text: state.drive.status })
+  page.append(toolbar, crumb, makeNode('div', { class: 'drive-search-row' }, searchInput), list, status, uploadInput)
+  drivePageNodes.usage = usageNode
+  drivePageNodes.crumb = crumb
+  drivePageNodes.list = list
+  drivePageNodes.status = status
+  drivePageNodes.search = searchInput
+  driveRenderChrome()
+  // 恢复重建前的滚动位置（render 开头记下的），避免整页重建把列表弹回顶部
+  try {
+    el.view.scrollTop = Number(state.drive.scrollTop) || 0
+  } catch {
+    // 老内核/异常布局拿不到滚动位置不影响页面
+  }
+  driveEnsureLoaded()
+}
+
+/** 进入页面后的加载决策：tab 切换/登录切换后强制刷新，其余复用缓存。 */
+function driveEnsureLoaded() {
+  if (driveProtocolBlocked()) return
+  const view = state.drive
+  if (view.needsRefresh) {
+    view.needsRefresh = false
+    // 刷新但保留滚动位置：切回 tab 不该把列表弹回顶部
+    void driveLoadFirstPage({ resetScroll: false })
+    return
+  }
+  // error 时不自动重试（失败页有「重试」按钮），否则每次外部 render 都会再打一次请求
+  if (!view.loaded && !view.loading && !view.error) void driveLoadFirstPage({ resetScroll: false })
+}
+
+/** 用量 + 面包屑 + 列表一起按缓存刷新（网盘页节点在时才动）。 */
+function driveRenderChrome() {
+  if (!drivePageNodes?.root) return
+  if (drivePageNodes.usage) drivePageNodes.usage.textContent = driveUsageLabel()
+  driveRenderCrumb()
+  driveRenderList()
+}
+
+/** 面包屑：全部文件 › 文件夹 …（只有点击祖先/根才导航，当前层不可点）。 */
+function driveRenderCrumb() {
+  const nodes = drivePageNodes
+  if (!nodes?.crumb) return
+  const parts = []
+  const rootBtn = makeNode('button', { class: 'drive-crumb-item', type: 'button' }, '全部文件')
+  rootBtn.addEventListener('click', () => {
+    if (state.drive.folderId !== null || state.drive.path.length > 0) driveOpenPath(-1)
+  })
+  parts.push(rootBtn)
+  state.drive.path.forEach((folder, index) => {
+    parts.push(makeNode('span', { class: 'drive-crumb-sep', text: '›' }))
+    const btn = makeNode('button', {
+      class: index === state.drive.path.length - 1 ? 'drive-crumb-item current' : 'drive-crumb-item',
+      type: 'button',
+      text: folder.name || '文件夹',
+    })
+    if (index < state.drive.path.length - 1) btn.addEventListener('click', () => driveOpenPath(index))
+    parts.push(btn)
+  })
+  nodes.crumb.replaceChildren(...parts)
+}
+
+/** 列表：文件夹在前、文件在后；空状态区分「根目录空 / 文件夹空 / 搜索无结果」。 */
+function driveRenderList() {
+  const nodes = drivePageNodes
+  if (!nodes?.list) return
+  const view = state.drive
+  nodes.list.replaceChildren()
+  if (view.loading && !view.loaded) {
+    nodes.list.append(makeNode('div', { class: 'drive-loading', text: '加载中…' }))
+    return
+  }
+  if (view.error) {
+    const retry = makeNode('button', {
+      class: 'btn tiny',
+      type: 'button',
+      onclick: () => void driveLoadFirstPage({ resetScroll: true }),
+    }, '重试')
+    nodes.list.append(makeNode('div', { class: 'drive-error' },
+      makeNode('div', { class: 'hint', text: view.error }), retry))
+    return
+  }
+  if (view.folders.length === 0 && view.files.length === 0) {
+    nodes.list.append(driveEmptyNode())
+    return
+  }
+  for (const folder of view.folders) nodes.list.append(driveFolderRow(folder))
+  for (const file of view.files) nodes.list.append(driveFileRow(file))
+  driveSyncMoreHint()
+  if (view.loadingMore) nodes.list.append(makeNode('div', { class: 'drive-loading', text: '加载中…' }))
+}
+
+function driveEmptyNode() {
+  const view = state.drive
+  const inFolder = view.path.length > 0
+  const text = view.query
+    ? `没有找到「${view.query}」相关的文件`
+    : inFolder
+      ? '这个文件夹还是空的'
+      : '网盘还是空的，点上方「上传」存点文件吧'
+  return makeNode('div', { class: 'drive-empty' },
+    makeNode('div', { class: 'drive-empty-icon', text: view.query ? '🔍' : '☁' }),
+    makeNode('div', { class: 'empty', text }))
+}
+
+/** 「上滑加载更多」占位：有 nextCursor 才出现（滚动监听在文件末尾统一注册）。 */
+function driveSyncMoreHint() {
+  const nodes = drivePageNodes
+  if (!nodes?.list) return
+  for (const node of nodes.list.querySelectorAll('.drive-more')) node.remove()
+  const view = state.drive
+  if (view.cursor && view.loaded && !view.error) {
+    nodes.list.append(makeNode('div', { class: 'drive-more', text: '上滑加载更多' }))
+  }
+}
+
+function driveFolderRow(folder) {
+  const dots = makeNode('button', { class: 'drive-dots', type: 'button', title: '更多', 'aria-label': '更多操作' }, '⋮')
+  const meta = driveFolderMeta(folder)
+  const row = makeNode('div', { class: 'drive-row drive-folder' },
+    makeNode('div', { class: 'drive-icon', text: '📁' }),
+    makeNode('div', { class: 'drive-main' },
+      makeNode('div', { class: 'drive-name', text: folder.name || '未命名文件夹' }),
+      meta ? makeNode('div', { class: 'drive-meta', text: meta }) : null),
+    dots)
+  row.addEventListener('click', (event) => {
+    if (event?.target === dots) return
+    driveEnterFolder(folder)
+  })
+  dots.addEventListener('click', (event) => {
+    event?.stopPropagation?.()
+    openDriveActionMenu(dots, driveFolderMenuItems(folder))
+  })
+  return row
+}
+
+function driveFileRow(file) {
+  const dots = makeNode('button', { class: 'drive-dots', type: 'button', title: '更多', 'aria-label': '更多操作' }, '⋮')
+  const meta = [fmtSize(file.size), driveDateText(file.updatedAt || file.createdAt)].filter(Boolean).join(' · ')
+  const row = makeNode('div', { class: 'drive-row drive-file' },
+    makeNode('div', { class: 'drive-icon', text: driveFileIcon(file.mime) }),
+    makeNode('div', { class: 'drive-main' },
+      makeNode('div', { class: 'drive-name', text: file.name || '未命名文件' }),
+      makeNode('div', { class: 'drive-meta', text: meta })),
+    dots)
+  // 点行 = 打开操作菜单（移动端 ⋮ 太小；桌面端右键菜单在聊天附件里，不在这里）
+  row.addEventListener('click', () => openDriveActionMenu(dots, driveFileMenuItems(file)))
+  dots.addEventListener('click', (event) => {
+    event?.stopPropagation?.()
+    openDriveActionMenu(dots, driveFileMenuItems(file))
+  })
+  return row
+}
+
+// ── 网盘页：导航 / 分页 ─────────────────────────────────────────
+
+/** 进入子文件夹（drill down）：清掉搜索词，重新拉这一层。 */
+function driveEnterFolder(folder) {
+  const view = state.drive
+  view.path = [...view.path, { id: folder.id, name: folder.name || '文件夹' }]
+  view.folderId = folder.id
+  view.query = ''
+  if (drivePageNodes?.search) drivePageNodes.search.value = ''
+  void driveLoadFirstPage({ resetScroll: true })
+}
+
+/** 面包屑跳转：index = -1 表示根，否则跳到 path[index] 这一层。 */
+function driveOpenPath(index) {
+  const view = state.drive
+  if (index < 0) {
+    view.path = []
+    view.folderId = null
+  } else {
+    view.path = view.path.slice(0, index + 1)
+    view.folderId = view.path[index]?.id ?? null
+  }
+  view.query = ''
+  if (drivePageNodes?.search) drivePageNodes.search.value = ''
+  void driveLoadFirstPage({ resetScroll: true })
+}
+
+/**
+ * 拉当前层第一页（重置列表）。
+ *
+ * @param {{ resetScroll?: boolean }} [options] 换目录/搜索时滚回顶部
+ */
+async function driveLoadFirstPage({ resetScroll = false } = {}) {
+  if (driveProtocolBlocked()) return
+  const view = state.drive
+  const token = ++driveLoadToken
+  view.loading = true
+  view.error = ''
+  driveRenderList()
+  try {
+    const page = await drive.list({ folderId: view.folderId, query: view.query, limit: DRIVE_PAGE_SIZE })
+    if (token !== driveLoadToken) return
+    view.loading = false
+    view.loaded = true
+    view.folders = page.folders
+    view.files = page.files
+    view.usage = page.usage
+    view.cursor = page.nextCursor
+    driveRenderChrome()
+    if (resetScroll) {
+      state.drive.scrollTop = 0
+      el.view.scrollTop = 0
+    }
+  } catch (error) {
+    if (token !== driveLoadToken) return
+    view.loading = false
+    view.error = `网盘加载失败：${driveErrorText(error)}`
+    driveRenderList()
+  }
+}
+
+/**
+ * 滚动到底部加载下一页：增量 append 新行，不清空已有列表。
+ *
+ * 去重按 id（服务端翻页期间有新增文件时可能重复出现）；游标只在请求成功后推进。
+ */
+async function driveLoadMore() {
+  if (driveProtocolBlocked()) return
+  const view = state.drive
+  if (!view.cursor || view.loading || view.loadingMore || view.error) return
+  const nodes = drivePageNodes
+  view.loadingMore = true
+  const loadingNode = makeNode('div', { class: 'drive-loading', text: '加载更多…' })
+  if (nodes?.list) nodes.list.append(loadingNode)
+  try {
+    const page = await drive.list({
+      folderId: view.folderId,
+      query: view.query,
+      cursor: view.cursor,
+      limit: DRIVE_PAGE_SIZE,
+    })
+    view.loadingMore = false
+    view.cursor = page.nextCursor
+    view.usage = page.usage
+    const knownFolders = new Set(view.folders.map((folder) => folder.id))
+    const newFolders = page.folders.filter((folder) => !knownFolders.has(folder.id))
+    const knownFiles = new Set(view.files.map((file) => file.id))
+    const newFiles = page.files.filter((file) => !knownFiles.has(file.id))
+    view.folders.push(...newFolders)
+    view.files.push(...newFiles)
+    loadingNode.remove()
+    if (nodes && drivePageNodes === nodes) {
+      if (drivePageNodes.usage) drivePageNodes.usage.textContent = driveUsageLabel()
+      for (const folder of newFolders) nodes.list.append(driveFolderRow(folder))
+      for (const file of newFiles) nodes.list.append(driveFileRow(file))
+      driveSyncMoreHint()
+    } else {
+      driveRenderChrome()
+    }
+  } catch (error) {
+    view.loadingMore = false
+    loadingNode.remove()
+    driveSetStatus(`加载更多失败：${driveErrorText(error)}`)
+  }
+}
+
+// ── 网盘页：动作菜单 ────────────────────────────────────────────
+
+function closeDriveActionMenu() {
+  if (!driveMenuEl) return false
+  driveMenuEl.remove()
+  driveMenuEl = null
+  return true
+}
+
+/**
+ * 小动作菜单（⋮ 弹出）：半透明背景 + 贴着按钮定位的白色菜单。
+ * 用独立根节点而不是 document 监听：背景点击即关，返回键也能关（见 __podBack）。
+ */
+function openDriveActionMenu(anchor, items) {
+  closeDriveActionMenu()
+  const backdrop = makeNode('div', { class: 'drive-menu-backdrop' })
+  const panel = makeNode('div', { class: 'drive-menu', role: 'menu' })
+  backdrop.addEventListener('click', () => closeDriveActionMenu())
+  panel.addEventListener('click', (event) => event?.stopPropagation?.())
+  for (const item of Array.isArray(items) ? items : []) {
+    const btn = makeNode('button', {
+      class: item.danger ? 'drive-menu-item danger' : 'drive-menu-item',
+      type: 'button',
+      role: 'menuitem',
+    }, makeNode('span', { text: String(item.label ?? '') }))
+    btn.addEventListener('click', (event) => {
+      event?.stopPropagation?.()
+      closeDriveActionMenu()
+      try {
+        item.run()
+      } catch (error) {
+        driveSetStatus(driveErrorText(error))
+      }
+    })
+    panel.append(btn)
+  }
+  const root = makeNode('div', { class: 'drive-menu-root' }, backdrop, panel)
+  document.body.append(root)
+  driveMenuEl = root
+  // 定位：优先贴按钮右下；越界翻到上方/左侧（窄屏也点得到）
+  try {
+    const rect = typeof anchor?.getBoundingClientRect === 'function' ? anchor.getBoundingClientRect() : null
+    const width = 172
+    const height = Math.max(44, panel.getBoundingClientRect?.().height || (items.length * 42 + 8))
+    const vw = Number(window.innerWidth) || 0
+    const vh = Number(window.innerHeight) || 0
+    let left = rect ? rect.right - width : 12
+    if (vw > 0) left = Math.min(Math.max(8, left), vw - width - 8)
+    let top = rect ? rect.bottom + 6 : 60
+    if (vh > 0 && rect && top + height > vh - 8) top = Math.max(8, rect.top - height - 6)
+    panel.style.left = `${Math.round(left)}px`
+    panel.style.top = `${Math.round(top)}px`
+  } catch {
+    // 定位失败也不影响菜单可用（退化为左上角）
+  }
+}
+
+function driveFileMenuItems(file) {
+  return [
+    { label: '下载', run: () => driveDownloadFile(file) },
+    { label: '重命名', run: () => void driveRenameFile(file) },
+    { label: '移动', run: () => void driveMoveFile(file) },
+    { label: '分享', run: () => void driveShareFile(file) },
+    { label: '删除', danger: true, run: () => void driveDeleteFile(file) },
+  ]
+}
+
+function driveFolderMenuItems(folder) {
+  return [
+    { label: '重命名', run: () => void driveRenameFolder(folder) },
+    { label: '移动', run: () => void driveMoveFolder(folder) },
+    { label: '清空文件夹', danger: true, run: () => void driveClearFolder(folder) },
+    { label: '删除文件夹', danger: true, run: () => void driveDeleteFolder(folder) },
+  ]
+}
+
+// ── 网盘页：文件/文件夹动作 ─────────────────────────────────────
+
+/** 下载：桌面壳走系统下载器，网页版用临时 <a download>（token 在 URL 查询参数里）。 */
+function driveDownloadFile(file) {
+  const name = file.name || 'file'
+  const url = drive.downloadUrl(file.id)
+  const native = nativeFs()
+  if (native?.downloadFile) {
+    try {
+      native.downloadFile(url, name, file.mime || '')
+      driveSetStatus(`已开始下载：${name}（在系统下载里查看）`)
+      return
+    } catch {
+      // 掉到浏览器下载兜底
+    }
+  }
+  const link = makeNode('a', { href: url, download: name })
+  link.style.display = 'none'
+  document.body.append(link)
+  link.click()
+  link.remove()
+  driveSetStatus(`已开始下载：${name}`)
+}
+
+async function driveRenameFile(file) {
+  const next = await promptText('重命名文件', file.name || '')
+  if (next === null) return
+  const name = next.trim()
+  if (!name || name === file.name) return
+  try {
+    await drive.updateFile(file.id, { name })
+    driveSetStatus('已重命名')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`重命名失败：${driveErrorText(error)}`)
+  }
+}
+
+async function driveRenameFolder(folder) {
+  const next = await promptText('重命名文件夹', folder.name || '')
+  if (next === null) return
+  const name = next.trim()
+  if (!name || name === folder.name) return
+  try {
+    await drive.updateFolder(folder.id, { name })
+    driveSetStatus('已重命名')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`重命名失败：${driveErrorText(error)}`)
+  }
+}
+
+async function driveMoveFile(file) {
+  const target = await drivePickFolder({ title: `移动「${file.name || '文件'}」到` })
+  if (target === undefined) return
+  try {
+    await drive.updateFile(file.id, { folderId: target })
+    driveSetStatus('已移动')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`移动失败：${driveErrorText(error)}`)
+  }
+}
+
+async function driveMoveFolder(folder) {
+  const target = await drivePickFolder({ title: `移动「${folder.name || '文件夹'}」到`, excludeId: folder.id })
+  if (target === undefined) return
+  try {
+    await drive.updateFolder(folder.id, { parentId: target })
+    driveSetStatus('已移动')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`移动失败：${driveErrorText(error)}`)
+  }
+}
+
+/** 删除文件：普通确认（不是 6 位数字；6 位只留给「清空文件夹」）。 */
+async function driveDeleteFile(file) {
+  const name = file.name || '文件'
+  if (!(await confirmAction(`删除文件「${name}」？\n\n删除后，聊天里分享过这个文件的消息会显示“文件已删除”。`))) return
+  try {
+    await drive.deleteFile(file.id)
+    driveSetStatus('已删除')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`删除失败：${driveErrorText(error)}`)
+  }
+}
+
+/** 删除文件夹：默认只删文件夹，里面的文件移到根目录（中继默认 move 语义）。 */
+async function driveDeleteFolder(folder) {
+  const name = folder.name || '文件夹'
+  if (!(await confirmAction(`删除文件夹「${name}」？\n\n文件夹里的文件会移到根目录，不会删除。`))) return
+  try {
+    await drive.deleteFolder(folder.id)
+    driveSetStatus('文件夹已删除')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`删除失败：${driveErrorText(error)}`)
+  }
+}
+
+/** 清空文件夹：连文件一起永久删除，用 6 位数字确认（与清空缓存同一套范式）。 */
+async function driveClearFolder(folder) {
+  const name = folder.name || '文件夹'
+  const ok = await confirmDanger({
+    title: '清空文件夹',
+    message: `清空「${name}」？\n\n文件夹里的文件会被永久删除（不是移到根目录），删除后无法恢复。\n已分享到聊天里的这些文件会显示“文件已删除”。`,
+    confirmText: '清空',
+  })
+  if (!ok) return
+  try {
+    await drive.deleteFolder(folder.id, { purge: true })
+    driveSetStatus('文件夹已清空')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`清空失败：${driveErrorText(error)}`)
+  }
+}
+
+/**
+ * 分享到私聊/群：选会话 → 发一条**只带网盘文件 id 引用**的消息（不产生副本、不上传字节）。
+ *
+ * sendText 以 activeContact() 为目标，所以这里临时切到目标会话发送，发完恢复原会话；
+ * 消息进入目标会话后，接收方点卡片走 /files/:id（中继先查缓冲再查网盘）。
+ */
+async function driveShareFile(file) {
+  if (state.contacts.length === 0) {
+    driveSetStatus('还没有联系人或群，先去「消息」里建一个')
+    return
+  }
+  const contact = await drivePickContact({ title: `分享「${file.name || '文件'}」到` })
+  if (!contact) return
+  const previousChatId = state.activeChatId
+  const previousSeq = state.seq
+  const previousDraft = state.draft
+  state.activeChatId = contact.chatId
+  state.seq = Number(contact.seq) || 0
+  state.draft = contact.draft ?? ''
+  try {
+    await sendText('', [{
+      id: file.id,
+      name: file.name || '文件',
+      size: Number(file.size) || 0,
+      mime: file.mime || 'application/octet-stream',
+    }])
+    driveSetStatus(`已分享给「${contact.name || contact.chatId}」`)
+  } catch (error) {
+    driveSetStatus(`分享失败：${error?.message ?? driveErrorText(error)}`)
+  } finally {
+    state.activeChatId = previousChatId
+    state.seq = previousSeq
+    state.draft = previousDraft
+  }
+}
+
+// ── 网盘页：上传 / 新建 ────────────────────────────────────────
+
+/**
+ * 上传本地文件到当前文件夹：**串行** await（并发大文件会把手机流量/内存打满）。
+ * 失败逐个报（不中断后面的文件）；完成后刷新当前列表看新文件。
+ * 进度只有「第几个/共几个」——fetch 上传没有跨浏览器可靠的上传百分比。
+ */
+async function driveUploadFiles(fileList) {
+  if (driveProtocolBlocked()) return
+  if (!state.token) {
+    driveSetStatus('尚未登录')
+    return
+  }
+  const files = Array.from(fileList ?? [])
+  if (files.length === 0) return
+  if (state.drive.uploading) {
+    driveSetStatus('还有文件在上传，稍等')
+    return
+  }
+  state.drive.uploading = true
+  const folderId = state.drive.folderId
+  let done = 0
+  let failed = 0
+  let lastError = ''
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index]
+    if (Number(file.size) > DRIVE_UPLOAD_MAX_BYTES) {
+      failed += 1
+      lastError = `${file.name} 超过 100 MB 上限`
+      driveSetStatus(`上传失败（${file.name}）：超过 100 MB 上限`)
+      continue
+    }
+    driveSetStatus(`上传中 ${index + 1}/${files.length}：${file.name}`, 0)
+    try {
+      await drive.upload({ blob: file, name: file.name, mime: file.type || '', folderId })
+      done += 1
+    } catch (error) {
+      failed += 1
+      lastError = `${file.name}：${driveErrorText(error)}`
+      driveSetStatus(`上传失败（${file.name}）：${driveErrorText(error)}`)
+    }
+  }
+  state.drive.uploading = false
+  if (done > 0) await driveLoadFirstPage()
+  if (failed === 0) driveSetStatus(`已上传 ${done} 个文件`)
+  else if (done === 0) driveSetStatus(`上传失败：${lastError}`)
+  else driveSetStatus(`已上传 ${done} 个，失败 ${failed} 个（${lastError}）`)
+}
+
+async function driveCreateFolder() {
+  if (driveProtocolBlocked()) return
+  const next = await promptText('新建文件夹', '')
+  if (next === null) return
+  const name = next.trim()
+  if (!name) {
+    driveSetStatus('文件夹名不能为空')
+    return
+  }
+  try {
+    await drive.createFolder(name, state.drive.folderId)
+    driveSetStatus('已新建文件夹')
+    await driveLoadFirstPage()
+  } catch (error) {
+    driveSetStatus(`新建失败：${driveErrorText(error)}`)
+  }
+}
+
+// ── 文件夹选择弹窗（移动目标 / 分享对象）──────────────────────────
+
+function closeDriveFolderPicker() {
+  const overlay = driveFolderPickerEl
+  if (!overlay) return false
+  driveFolderPickerEl = null
+  overlay.remove()
+  const resolve = driveFolderPickerResolve
+  driveFolderPickerResolve = null
+  if (typeof resolve === 'function') resolve(undefined)
+  return true
+}
+
+/**
+ * 移动目标的文件夹选择器。
+ *
+ * 简化版：可以逐层进入（面包屑返回），底部「移到这里」= 当前层；根目录 = 「移到根目录」。
+ * @returns {Promise<string|null|undefined>} 文件夹 id / null（根）/ undefined（取消）
+ */
+function drivePickFolder({ title = '选择文件夹', excludeId = '' } = {}) {
+  return new Promise((resolve) => {
+    closeDriveFolderPicker()
+    const overlay = makeNode('div', { class: 'drive-sheet-overlay' })
+    const card = makeNode('div', { class: 'drive-sheet' })
+    const titleNode = makeNode('div', { class: 'drive-sheet-title', text: title })
+    const closeBtn = makeNode('button', { class: 'drive-sheet-close', type: 'button', text: '×', title: '关闭' })
+    const crumb = makeNode('div', { class: 'drive-sheet-crumb' })
+    const list = makeNode('div', { class: 'drive-sheet-list' })
+    const cancelBtn = makeNode('button', { class: 'btn', type: 'button' }, '取消')
+    const pickBtn = makeNode('button', { class: 'btn primary', type: 'button' }, '移到这里')
+    const foot = makeNode('div', { class: 'drive-sheet-foot' }, cancelBtn, pickBtn)
+    card.append(makeNode('div', { class: 'drive-sheet-head' }, titleNode, closeBtn), crumb, list, foot)
+    overlay.append(card)
+    document.body.append(overlay)
+    driveFolderPickerEl = overlay
+    driveFolderPickerResolve = resolve
+
+    let levelId = null
+    let levelPath = []
+    let done = false
+    const finish = (value) => {
+      if (done) return
+      done = true
+      driveFolderPickerEl = null
+      driveFolderPickerResolve = null
+      overlay.remove()
+      resolve(value)
+    }
+    const renderCrumb = () => {
+      crumb.replaceChildren()
+      const rootBtn = makeNode('button', { class: 'drive-crumb-item', type: 'button' }, '全部文件')
+      rootBtn.addEventListener('click', () => {
+        levelId = null
+        levelPath = []
+        void loadLevel()
+      })
+      crumb.append(rootBtn)
+      levelPath.forEach((folder, index) => {
+        const btn = makeNode('button', { class: 'drive-crumb-item', type: 'button', text: folder.name || '文件夹' })
+        btn.addEventListener('click', () => {
+          levelPath = levelPath.slice(0, index + 1)
+          levelId = folder.id
+          void loadLevel()
+        })
+        crumb.append(makeNode('span', { class: 'drive-crumb-sep', text: '›' }), btn)
+      })
+      const current = levelPath[levelPath.length - 1]
+      pickBtn.textContent = current ? `移到「${current.name || '文件夹'}」` : '移到根目录'
+    }
+    const loadLevel = async () => {
+      renderCrumb()
+      list.replaceChildren(makeNode('div', { class: 'drive-loading', text: '加载中…' }))
+      try {
+        const page = await drive.list({ folderId: levelId, limit: DRIVE_PAGE_SIZE })
+        if (driveFolderPickerEl !== overlay) return
+        list.replaceChildren()
+        const folders = page.folders.filter((folder) => folder.id !== excludeId)
+        if (folders.length === 0) list.append(makeNode('div', { class: 'hint', text: '这一层没有子文件夹' }))
+        for (const folder of folders) {
+          const row = makeNode('div', { class: 'drive-picker-row drive-picker-folder' },
+            makeNode('div', { class: 'drive-icon', text: '📁' }),
+            makeNode('div', { class: 'drive-picker-name', text: folder.name || '文件夹' }),
+            makeNode('div', { class: 'chev', text: '›' }))
+          row.addEventListener('click', () => {
+            levelId = folder.id
+            levelPath = [...levelPath, folder]
+            void loadLevel()
+          })
+          list.append(row)
+        }
+      } catch (error) {
+        if (driveFolderPickerEl !== overlay) return
+        list.replaceChildren(makeNode('div', { class: 'hint', text: `读取失败：${driveErrorText(error)}` }))
+      }
+    }
+    cancelBtn.addEventListener('click', () => finish(undefined))
+    closeBtn.addEventListener('click', () => finish(undefined))
+    overlay.addEventListener('click', () => finish(undefined))
+    card.addEventListener('click', (event) => event?.stopPropagation?.())
+    pickBtn.addEventListener('click', () => finish(levelId))
+    void loadLevel()
+  })
+}
+
+function closeDriveContactPicker() {
+  const overlay = driveContactPickerEl
+  if (!overlay) return false
+  driveContactPickerEl = null
+  overlay.remove()
+  const resolve = driveContactPickerResolve
+  driveContactPickerResolve = null
+  if (typeof resolve === 'function') resolve(null)
+  return true
+}
+
+/** 分享对象选择：列出全部联系人与群（单选）。取消返回 null。 */
+function drivePickContact({ title = '分享到' } = {}) {
+  return new Promise((resolve) => {
+    closeDriveContactPicker()
+    const overlay = makeNode('div', { class: 'drive-sheet-overlay' })
+    const card = makeNode('div', { class: 'drive-sheet' })
+    const titleNode = makeNode('div', { class: 'drive-sheet-title', text: title })
+    const closeBtn = makeNode('button', { class: 'drive-sheet-close', type: 'button', text: '×', title: '关闭' })
+    const list = makeNode('div', { class: 'drive-sheet-list' })
+    const cancelBtn = makeNode('button', { class: 'btn', type: 'button' }, '取消')
+    const foot = makeNode('div', { class: 'drive-sheet-foot' }, cancelBtn)
+    card.append(makeNode('div', { class: 'drive-sheet-head' }, titleNode, closeBtn), list, foot)
+    overlay.append(card)
+    document.body.append(overlay)
+    driveContactPickerEl = overlay
+    driveContactPickerResolve = resolve
+    let done = false
+    const finish = (value) => {
+      if (done) return
+      done = true
+      driveContactPickerEl = null
+      driveContactPickerResolve = null
+      overlay.remove()
+      resolve(value)
+    }
+    for (const contact of state.contacts) {
+      const row = makeNode('div', { class: 'drive-picker-row' },
+        avatarNode(contact.avatar || '', contact.name || 'agent', 'row'),
+        makeNode('div', { class: 'drive-picker-main' },
+          makeNode('div', { class: 'drive-picker-name', text: contact.name || contact.chatId }),
+          makeNode('div', { class: 'drive-meta', text: contact.kind === 'group' ? `群 · ${contact.chatId}` : `私聊 · ${contact.chatId}` })))
+      row.addEventListener('click', () => finish(contact))
+      list.append(row)
+    }
+    if (state.contacts.length === 0) list.append(makeNode('div', { class: 'hint', text: '还没有联系人或群' }))
+    cancelBtn.addEventListener('click', () => finish(null))
+    closeBtn.addEventListener('click', () => finish(null))
+    overlay.addEventListener('click', () => finish(null))
+    card.addEventListener('click', (event) => event?.stopPropagation?.())
+  })
+}
+
+// ── 聊天：+ 菜单与网盘 picker ─────────────────────────────────
+
+function closeChatAttachMenu() {
+  if (!chatAttachMenuEl) return false
+  chatAttachMenuEl.remove()
+  chatAttachMenuEl = null
+  return true
+}
+
+/**
+ * 输入栏 `+` 的底部动作面板：本地文件（原有行为）+ 网盘文件（新增，点开才加载索引）。
+ * 不改 chat-view：它的 onPickFile 回调被指向这里即可。
+ */
+function openChatAttachMenu() {
+  closeChatAttachMenu()
+  const overlay = makeNode('div', { class: 'action-sheet-overlay' })
+  const sheet = makeNode('div', { class: 'action-sheet' })
+  const titleNode = makeNode('div', { class: 'action-sheet-title', text: '发送' })
+  const fileBtn = makeNode('button', { class: 'action-sheet-item', type: 'button' },
+    iconNode('plus'), makeNode('span', { text: '发送文件' }))
+  const driveBtn = makeNode('button', { class: 'action-sheet-item', type: 'button' },
+    iconNode('cloud'), makeNode('span', { text: '网盘文件' }))
+  const cancelBtn = makeNode('button', { class: 'action-sheet-cancel', type: 'button' }, '取消')
+  fileBtn.addEventListener('click', (event) => {
+    event?.stopPropagation?.()
+    closeChatAttachMenu()
+    getFilePicker().click()
+  })
+  driveBtn.addEventListener('click', (event) => {
+    event?.stopPropagation?.()
+    closeChatAttachMenu()
+    openDrivePicker()
+  })
+  cancelBtn.addEventListener('click', () => closeChatAttachMenu())
+  overlay.addEventListener('click', () => closeChatAttachMenu())
+  sheet.addEventListener('click', (event) => event?.stopPropagation?.())
+  sheet.append(titleNode, fileBtn, driveBtn, cancelBtn)
+  overlay.append(sheet)
+  document.body.append(overlay)
+  chatAttachMenuEl = overlay
+}
+
+function closeDrivePicker() {
+  if (!drivePickerEl) return false
+  drivePickerEl.remove()
+  drivePickerEl = null
+  return true
+}
+
+/**
+ * 聊天里的网盘 picker：**只在点「网盘文件」时才调用**（严禁进聊天就预加载）。
+ *
+ * 面包屑下钻 + 搜索 + 游标分页 + 多选；点「发送(n)」只发 file id 引用，不上传字节。
+ * 取消/关闭即停止后续加载（所有异步回调都先判断 overlay 是否还挂着）。
+ */
+function openDrivePicker() {
+  closeDrivePicker()
+  if (driveProtocolBlocked()) {
+    setStatus('中继未升级到协议 3，网盘暂不可用')
+    return
+  }
+  const picked = new Map()
+  let folderId = null
+  let folderPath = []
+  let query = ''
+  let cursor = null
+  let loading = false
+  let loadToken = 0
+  /** 加载途中又改了搜索词/换了目录：这次返回后补一次 reset，别把旧结果当新查询 */
+  let pendingReset = false
+
+  const overlay = makeNode('div', { class: 'drive-picker-overlay' })
+  const card = makeNode('div', { class: 'drive-picker' })
+  const titleNode = makeNode('div', { class: 'picker-title', text: '选择网盘文件' })
+  const closeBtn = makeNode('button', { class: 'picker-close', type: 'button', text: '×', title: '关闭' })
+  const crumb = makeNode('div', { class: 'picker-crumb' })
+  const searchInput = makeNode('input', { type: 'search', class: 'drive-search', placeholder: '搜索网盘文件' })
+  const list = makeNode('div', { class: 'picker-list' })
+  const footCount = makeNode('span', { class: 'hint', text: '' })
+  const sendBtn = makeNode('button', { class: 'btn primary', type: 'button' }, '发送')
+  const cancelBtn = makeNode('button', { class: 'btn', type: 'button' }, '取消')
+  const foot = makeNode('div', { class: 'picker-foot' },
+    footCount,
+    makeNode('div', { class: 'picker-foot-actions' }, cancelBtn, sendBtn))
+  card.append(
+    makeNode('div', { class: 'picker-head' },
+      makeNode('span', { class: 'picker-icon' }, iconNode('cloud', 20)),
+      titleNode,
+      closeBtn),
+    crumb,
+    makeNode('div', { class: 'picker-search' }, searchInput),
+    list,
+    foot,
+  )
+  overlay.append(card)
+  document.body.append(overlay)
+  drivePickerEl = overlay
+
+  const isOpen = () => drivePickerEl === overlay
+
+  const syncFoot = () => {
+    const count = picked.size
+    sendBtn.disabled = count === 0
+    sendBtn.textContent = count > 0 ? `发送(${count})` : '发送'
+    footCount.textContent = count > 0 ? `已选 ${count} 个` : ''
+  }
+
+  const renderCrumb = () => {
+    crumb.replaceChildren()
+    const rootBtn = makeNode('button', { class: 'drive-crumb-item', type: 'button' }, '全部文件')
+    rootBtn.addEventListener('click', () => {
+      if (folderId === null && folderPath.length === 0) return
+      folderId = null
+      folderPath = []
+      query = ''
+      searchInput.value = ''
+      void loadPage(true)
+    })
+    crumb.append(rootBtn)
+    folderPath.forEach((folder, index) => {
+      const btn = makeNode('button', {
+        class: index === folderPath.length - 1 ? 'drive-crumb-item current' : 'drive-crumb-item',
+        type: 'button',
+        text: folder.name || '文件夹',
+      })
+      if (index < folderPath.length - 1) {
+        btn.addEventListener('click', () => {
+          folderPath = folderPath.slice(0, index + 1)
+          folderId = folder.id
+          query = ''
+          searchInput.value = ''
+          void loadPage(true)
+        })
+      }
+      crumb.append(makeNode('span', { class: 'drive-crumb-sep', text: '›' }), btn)
+    })
+  }
+
+  const fileRow = (file) => {
+    const selected = picked.has(file.id)
+    const mark = makeNode('div', { class: selected ? 'drive-pick-mark on' : 'drive-pick-mark', text: selected ? '✓' : '' })
+    const row = makeNode('div', { class: selected ? 'drive-picker-row drive-picker-file on' : 'drive-picker-row drive-picker-file' },
+      makeNode('div', { class: 'drive-icon', text: driveFileIcon(file.mime) }),
+      makeNode('div', { class: 'drive-picker-main' },
+        makeNode('div', { class: 'drive-picker-name', text: file.name || '未命名文件' }),
+        makeNode('div', { class: 'drive-meta', text: `${fmtSize(file.size)}${driveDateText(file.updatedAt || file.createdAt) ? ` · ${driveDateText(file.updatedAt || file.createdAt)}` : ''}` })),
+      mark)
+    row.addEventListener('click', () => {
+      if (picked.has(file.id)) picked.delete(file.id)
+      else picked.set(file.id, file)
+      const nowSelected = picked.has(file.id)
+      row.classList.toggle('on', nowSelected)
+      mark.classList.toggle('on', nowSelected)
+      mark.textContent = nowSelected ? '✓' : ''
+      syncFoot()
+    })
+    return row
+  }
+
+  const folderRow = (folder) => {
+    const row = makeNode('div', { class: 'drive-picker-row drive-picker-folder' },
+      makeNode('div', { class: 'drive-icon', text: '📁' }),
+      makeNode('div', { class: 'drive-picker-main' },
+        makeNode('div', { class: 'drive-picker-name', text: folder.name || '文件夹' })),
+      makeNode('div', { class: 'chev', text: '›' }))
+    row.addEventListener('click', () => {
+      folderId = folder.id
+      folderPath = [...folderPath, folder]
+      // 进文件夹 = 换一层：清掉搜索词（否则会"搜着搜着只看到子文件夹"）
+      query = ''
+      searchInput.value = ''
+      void loadPage(true)
+    })
+    return row
+  }
+
+  const loadPage = async (reset) => {
+    if (loading) {
+      if (reset) pendingReset = true
+      return
+    }
+    loading = true
+    pendingReset = false
+    const token = ++loadToken
+    renderCrumb()
+    for (const node of list.querySelectorAll('.drive-more')) node.remove()
+    if (reset) {
+      cursor = null
+      list.replaceChildren()
+    }
+    const loadingNode = makeNode('div', { class: 'drive-loading', text: '加载中…' })
+    list.append(loadingNode)
+    const runPending = () => {
+      if (!pendingReset) return
+      pendingReset = false
+      void loadPage(true)
+    }
+    try {
+      const page = await drive.list({
+        folderId,
+        query,
+        cursor: reset ? null : cursor,
+        limit: DRIVE_PAGE_SIZE,
+      })
+      if (!isOpen()) return
+      loading = false
+      if (token !== loadToken) return
+      loadingNode.remove()
+      cursor = page.nextCursor
+      if (reset && page.folders.length === 0 && page.files.length === 0) {
+        list.append(makeNode('div', { class: 'empty', text: query ? '没有匹配的文件' : '还没有网盘文件' }))
+      }
+      for (const folder of page.folders) list.append(folderRow(folder))
+      for (const file of page.files) list.append(fileRow(file))
+      if (cursor) list.append(makeNode('div', { class: 'drive-more', text: '上滑加载更多' }))
+      runPending()
+    } catch (error) {
+      if (!isOpen()) return
+      loading = false
+      loadingNode.remove()
+      list.append(makeNode('div', { class: 'drive-error' },
+        makeNode('div', { class: 'hint', text: `加载失败：${driveErrorText(error)}` })))
+      runPending()
+    }
+  }
+
+  let searchTimer = null
+  searchInput.addEventListener('input', () => {
+    if (searchTimer) clearTimeout(searchTimer)
+    const value = String(searchInput.value ?? '')
+    searchTimer = setTimeout(() => {
+      searchTimer = null
+      if (!isOpen()) return
+      query = value.trim()
+      void loadPage(true)
+    }, 300)
+  })
+  list.addEventListener('scroll', () => {
+    if (!isOpen() || loading || !cursor) return
+    if (list.scrollHeight - list.scrollTop - list.clientHeight < 200) void loadPage(false)
+  })
+  closeBtn.addEventListener('click', () => closeDrivePicker())
+  cancelBtn.addEventListener('click', () => closeDrivePicker())
+  overlay.addEventListener('click', () => closeDrivePicker())
+  card.addEventListener('click', (event) => event?.stopPropagation?.())
+  sendBtn.addEventListener('click', () => {
+    if (picked.size === 0) return
+    const attachments = [...picked.values()].map((file) => ({
+      id: file.id,
+      name: file.name || '文件',
+      size: Number(file.size) || 0,
+      mime: file.mime || 'application/octet-stream',
+    }))
+    closeDrivePicker()
+    void sendText('', attachments).catch((error) => {
+      setStatus(`发送失败：${error?.message ?? '请重试'}`)
+    })
+  })
+  syncFoot()
+  void loadPage(true)
+}
+
+// ── 聊天附件「保存到网盘」────────────────────────────────────────
+
+/**
+ * 聊天附件 → 网盘（服务端 import 复制，不发消息、不上传字节）。
+ *
+ * 普通二次确认（不是 6 位数字）：方案 §5.3 只要求防误触 + 说明会复制一份。
+ * 失败按 DriveApiError.code 映射；source_not_found = 聊天缓冲里的文件已过期。
+ */
+async function saveAttachmentToDrive(attachment) {
+  if (!attachment || !attachment.id) {
+    setStatus('这个附件不能保存到网盘')
+    return
+  }
+  if (driveProtocolBlocked()) {
+    setStatus('中继未升级到协议 3，网盘暂不可用')
+    return
+  }
+  const name = String(attachment.name ?? '文件')
+  const ok = await confirmAction(
+    `保存到网盘？\n\n文件会复制一份到网盘，聊天里的文件仍按原规则过期。\n\n${name}`,
+  )
+  if (!ok) return
+  setStatus('正在保存到网盘…', 0)
+  try {
+    await drive.importFromChat(String(attachment.id))
+    setStatus('已保存到网盘')
+  } catch (error) {
+    setStatus(`保存失败：${driveErrorText(error)}`)
+  }
+}
+
+/** 返回键/返回手势：先关网盘相关的浮层，再交给导航栈。 */
+function closeDriveOverlays() {
+  if (closeChatAttachMenu()) return true
+  if (closeDrivePicker()) return true
+  if (closeDriveFolderPicker()) return true
+  if (closeDriveContactPicker()) return true
+  if (closeDriveActionMenu()) return true
+  return false
 }
 
 /**
@@ -3716,6 +5151,9 @@ const rowBuilders = createRowBuilders({
       run()
     }
   },
+  // 聊天附件「保存到网盘」：文件卡片/语音长按与右键、图片查看器云朵按钮都走这里
+  // （方案 §5.3：不加常驻按钮，用长按/右键菜单承载；服务端 import 复制，不发消息）
+  onSaveToDrive: (attachment) => { void saveAttachmentToDrive(attachment) },
   // 等价旧 renderChat 内联的头像点击四步
   onAvatarClick: (mine) => {
     state.profileWho = mine ? 'me' : 'agent'
@@ -3768,6 +5206,8 @@ function chatViewContext() {
     buildRow: rowBuilders.buildMessageRow,
     buildTypingRow: rowBuilders.buildTypingRow,
     buildEmptyRow: rowBuilders.buildEmptyRow,
+    // B2：图片懒加载观察者的清理钩子（行卸载/替换时取消未加载图片的观察）
+    releaseLazyImages: rowBuilders.releaseLazyImages,
     renderStickerPanel,
     setStatus,
     state,
@@ -3775,13 +5215,32 @@ function chatViewContext() {
     getDisplay: chatDisplay,
     getVoiceState: () => voiceSession.getState(),
     onSend: () => { void submitDraft() },
-    onPickFile: () => getFilePicker().click(),
+    // `+` 不再是"直接选本地文件"：先弹动作面板（发送文件 / 网盘文件），见 openChatAttachMenu()
+    onPickFile: () => openChatAttachMenu(),
     onPickImage: () => getImagePicker().click(),
     // 录音键必须在点击的同步调用栈里进 getUserMedia：voice-session.toggle 第一段是同步的
     onToggleVoice: () => { void voiceSession.toggle(activeContact()?.chatId ?? '') },
     onToggleSticker: () => {
       state.stickerPanel = !state.stickerPanel
-      if (chatView) chatView.setStickerPanel(state.stickerPanel)
+      if (!state.stickerPanel) {
+        // 关闭面板：懒加载模式下释放表情 Blob，只保留节点隐藏
+        releaseStickers()
+        if (chatView) chatView.setStickerPanel(false)
+        return
+      }
+      // 打开面板：已加载直接展开；未加载先读 IndexedDB（读到再展开，避免闪一下"还没有收藏"）
+      if (stickersLoadedFlag) {
+        if (chatView) chatView.setStickerPanel(true)
+        return
+      }
+      setStatus('加载表情…', 0)
+      void ensureStickersLoaded()
+        .then(() => {
+          if (state.status === '加载表情…') setStatus('', 0)
+          if (state.stickerPanel && chatView) chatView.setStickerPanel(true)
+          else releaseStickers()
+        })
+        .catch(() => setStatus('表情加载失败'))
     },
     onRemovePending: (index) => {
       state.pending.splice(index, 1)
@@ -3817,11 +5276,35 @@ function destroyChatView() {
 }
 
 /**
+ * B4：离开聊天页/退后台时把已挂载行收缩到 keep 条，减少 DOM/图片常驻。
+ * 调试键：pod.debug.shrinkOnHide=0 关闭；pod.debug.shrinkKeep 覆盖保留行数（默认 40 = 首屏窗口）。
+ * 收缩失败只记诊断，不影响页面切换。
+ */
+function shrinkChatView(reason) {
+  if (!chatView) return
+  if (read('pod.debug.shrinkOnHide') === '0') return
+  const rawKeep = Number(read('pod.debug.shrinkKeep'))
+  const keep = Number.isFinite(rawKeep) && rawKeep > 0 ? Math.floor(rawKeep) : 40
+  try {
+    const removed = chatView.shrinkRows(keep)
+    if (removed > 0) {
+      state.debug.shrinkCount = (Number(state.debug.shrinkCount) || 0) + 1
+      state.debug.shrinkRowsLast = removed
+      state.debug.shrinkReasonLast = reason
+    }
+  } catch (error) {
+    state.debug.lastError = `shrink(${reason}): ${error?.message ?? error}`
+  }
+}
+
+/**
  * 离开聊天页：只 detach，保留实例和已挂载消息行（实现要点 8.1）。
  * 录音中离开聊天页要显式 cancelAll()，否则麦克风留在后台继续录（实现要点 8.5）。
+ * B4：detach 前先收缩已挂载行，避免切到设置/列表页后 200 行 DOM + 图片仍常驻。
  */
 function leaveChatView() {
   if (!chatView) return
+  shrinkChatView('leave')
   try {
     chatView.detach()
   } catch (error) {
@@ -4776,7 +6259,12 @@ function relaySection() {
 }
 
 let serverNameProbe = ''
-/** 探测中继名称（公开 /info）；设置页用来显示，失败静默。 */
+/**
+ * 探测中继名称与协议版本（公开 /info）；设置页用来显示，失败静默。
+ *
+ * 协议版本决定「网盘」tab 是否显示（< 3 隐藏，未知先显示）：
+ * 登录成功、启动时已有 token、打开设置页都会走到这里，成功一次就够（serverNameFor 挡住重复请求）。
+ */
 function ensureServerName() {
   const base = String(state.server || '').trim().replace(/\/+$/, '')
   if (!base) return
@@ -4786,11 +6274,19 @@ function ensureServerName() {
   fetch(`${base}/info`)
     .then((res) => res.json())
     .then((body) => {
-      if (body?.name) {
-        state.serverName = String(body.name)
+      let changed = false
+      const name = String(body?.name ?? '')
+      if (name && (!state.serverName || state.serverNameFor !== base)) {
+        state.serverName = name
         state.serverNameFor = base
-        render()
+        changed = true
       }
+      const protocol = Number(body?.protocol)
+      if (Number.isFinite(protocol) && protocol > 0 && protocol !== state.serverProtocol) {
+        state.serverProtocol = protocol
+        changed = true
+      }
+      if (changed) render()
     })
     .catch(() => {})
     .finally(() => {
@@ -5011,6 +6507,26 @@ function renderSettingsStorage() {
       makeNode('div', { class: 'hint' }, '具体目录由服务端决定，本客户端不假设其路径。'),
       makeNode('div', { class: 'hint' }, '注意：中继模式下的文件收发还没接通（目前只有文字消息）。'),
     ),
+    // 网盘用量（协议 3）：放在文件与缓存页，和本机文件库区分开（网盘在服务端、按账号隔离）
+    makeNode('div', { class: 'section' },
+      makeNode('div', { class: 'label' }, '网盘'),
+      makeNode('div', { class: 'hint', id: 'drive-usage' }, '网盘已用：统计中…'),
+      makeNode('div', { class: 'hint' }, '网盘按账号共享（同一账号的用户与 agent 共用一个盘），长期保留；和本机文件库是两份独立存储。'),
+      makeNode('div', { class: 'actions' },
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            state.tab = 'drive'
+            state.view = 'list'
+            state.settingsCat = ''
+            state.status = ''
+            state.drive.needsRefresh = true
+            navReset()
+            render()
+          },
+        }, '打开网盘'),
+      ),
+    ),
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '客户端文件目录（本机持久）'),
       makeNode('div', { class: 'hint', id: 'file-dir' }, '目录：网页版存于浏览器 IndexedDB'),
@@ -5172,6 +6688,7 @@ function renderSettingsStorage() {
     makeNode('div', { class: 'status', text: state.status }),
   )
   refreshFileUsage()
+  refreshDriveUsage()
 }
 
 // ── 麦克风自检（设置 → 诊断）─────────────────────────────
@@ -5554,6 +7071,40 @@ function renderMicTestPanel() {
   )
 }
 
+/**
+ * 采集内存诊断快照（0.8.3 批次 0）：只读现有状态，无副作用；诊断页与 window.__podMem() 共用。
+ *
+ * 数据来源都是本文件已有的计数：DOM 节点数、当前挂载行、文件 objectURL 缓存、
+ * 表情 Blob、图片节点、内存消息数、背景图 dataURL。真机五场景对比时以它为准。
+ */
+function collectMemorySnapshot() {
+  const background = String(state.profile?.background ?? '')
+  const backgroundIsImage = background.startsWith('data:')
+  const perf = typeof performance !== 'undefined' && performance.memory ? performance.memory : null
+  return {
+    performanceMemory: perf,
+    domNodes: typeof document !== 'undefined' ? document.getElementsByTagName('*').length : 0,
+    rows: {
+      mounted: chatView ? chatView.mountedCount() : 0,
+      window: chatView ? chatView.windowSize() : 0,
+      droppedTop: chatView ? chatView.droppedTop() : 0,
+      // B1：被底部上限卸载、滚回底部时可补回的条数
+      droppedTail: chatView ? chatView.droppedTail() : 0,
+    },
+    files: fileUrlCacheStats(),
+    stickers: {
+      loaded: stickersLoadedFlag,
+      count: state.stickers.length,
+      bytes: state.stickers.reduce((sum, item) => sum + (Number(item?.blob?.size) || 0), 0),
+    },
+    images: { dom: typeof document !== 'undefined' ? document.querySelectorAll('img').length : 0 },
+    messages: {
+      total: state.contacts.reduce((sum, contact) => sum + (contact.messages?.length ?? 0), 0),
+    },
+    background: { image: backgroundIsImage, dataUrlBytes: backgroundIsImage ? background.length : 0 },
+  }
+}
+
 function renderSettingsAbout() {
   // ── 诊断：出问题时先看这里，不用开控制台 ──
   const mine = activeContact()?.chatId ?? ''
@@ -5608,6 +7159,42 @@ function renderSettingsAbout() {
       makeNode('div', { class: 'hint' }, formatCspViolations(state.debug.cspViolations)),
       makeNode('div', { class: 'hint' },
         `Markdown 渲染：${state.debug.mdEnabled ? '开' : '关'}（上限 ${state.debug.mdLimit} 字）`),
+      // 0.8.3 批次 0：内存诊断一行（JS 堆/DOM/挂载行/文件缓存/表情/图片/消息/背景）
+      makeNode('div', { class: 'hint' }, collectMemory(collectMemorySnapshot()).line),
+      // 0.8.4 B1 调试：DOM 行上限切换（真机 A/B 归因用；写入后滚动一次即按新上限裁剪）
+      makeNode('div', { class: 'hint' }, (() => {
+        const raw = read('pod.debug.maxRows')
+        const shown = raw === '' ? '默认 200' : raw === '0' ? '不裁剪' : raw
+        return `DOM 行上限（调试）：${shown}`
+      })()),
+      makeNode('div', { class: 'actions' },
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            write('pod.debug.maxRows', '200')
+            setStatus('DOM 行上限已设为 200（滚动后生效）')
+          },
+        }, '200'),
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            write('pod.debug.maxRows', '120')
+            setStatus('DOM 行上限已设为 120（滚动后生效）')
+          },
+        }, '120'),
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            write('pod.debug.maxRows', '0')
+            setStatus('已关闭 DOM 行裁剪（仅调试）')
+          },
+        }, '不裁剪'),
+      ),
+      // B4：空闲收缩（离开聊天页/退后台）的诊断计数
+      makeNode('div', { class: 'hint' },
+        `空闲收缩：${Number(state.debug.shrinkCount) || 0} 次`
+        + ` · 最近卸载 ${Number(state.debug.shrinkRowsLast) || 0} 行`
+        + (state.debug.shrinkReasonLast ? `（${state.debug.shrinkReasonLast}）` : '')),
       state.debug?.lastError
         ? makeNode('div', { class: 'hint' }, `最后一次错误：${state.debug.lastError}`)
         : null,
@@ -5620,7 +7207,8 @@ function renderSettingsAbout() {
     makeNode('div', { class: 'section' },
       makeNode('div', { class: 'label' }, '关于'),
       makeNode('div', { class: 'hint' }, 'Pod App · 网页版/桌面版'),
-      makeNode('div', { class: 'hint' }, '协议版本：v2（中继 + 账号体系）'),
+      makeNode('div', { class: 'hint' },
+        `协议版本：v3（中继 + 账号体系 + 网盘）${state.serverProtocol > 0 ? `；当前中继协议 ${state.serverProtocol}` : ''}`),
       makeNode('div', { class: 'hint' }, '一个人类与一个 agent 的聊天软件'),
     ),
     makeNode('div', { class: 'section' },
@@ -5652,6 +7240,11 @@ window.__podOpenChat = (chatId) => {
   state.view = 'chat'
   render()
 }
+
+// 真机内存诊断入口（0.8.3 批次 0）：控制台执行 __podMem() 拿结构化数据；
+// __podMem().line 是一行摘要（与设置 → 关于 → 诊断页显示同一串）。
+window.__podMem = () => collectMemory(collectMemorySnapshot())
+
 // ── 事件与启动 ────────────────────────────────────────
 el.tabs.addEventListener('click', (event) => {
   const button = event.target.closest('.tab')
@@ -5661,7 +7254,19 @@ el.tabs.addEventListener('click', (event) => {
   state.view = 'list'
   state.settingsCat = ''
   state.status = ''
+  // 切回网盘：重新拉第一页（别人的账号/别的设备可能刚上传过），页面先显示缓存再刷新
+  if (state.tab === 'drive') state.drive.needsRefresh = true
   render()
+})
+
+// 网盘列表游标分页：滚到距底部 240px 内就拉下一页（监听只注册一次，#view 是常驻容器；
+// 非网盘页/别的 tab 直接返回，不会误触发）
+el.view.addEventListener('scroll', () => {
+  if (state.tab !== 'drive' || state.view !== 'list') return
+  state.drive.scrollTop = el.view.scrollTop
+  if (driveProtocolBlocked() || !state.drive.cursor) return
+  const remaining = el.view.scrollHeight - el.view.scrollTop - el.view.clientHeight
+  if (remaining < 240) void driveLoadMore()
 })
 
 // 返回：从聊天页回到消息列表（只注册一次，不能放在 render 里）
@@ -5703,6 +7308,31 @@ function refreshFileUsage() {
     })
 }
 
+/**
+ * 设置页「网盘已用/配额」：异步拉一次列表用量。
+ * 协议 < 3 / 失败只改这一行文字，不打断设置页；用量口径与网盘页顶部一致。
+ */
+function refreshDriveUsage() {
+  const node = document.getElementById('drive-usage')
+  if (!node) return
+  if (driveProtocolBlocked()) {
+    node.textContent = '网盘已用：中继未升级到协议 3，暂不可用'
+    return
+  }
+  node.textContent = '网盘已用：统计中…'
+  drive
+    .list({ limit: 1 })
+    .then((page) => {
+      const usage = page.usage || { used: 0, quota: 0 }
+      node.textContent = Number(usage.quota) > 0
+        ? `网盘已用：${fmtSize(usage.used)} / ${fmtSize(usage.quota)}`
+        : `网盘已用：${fmtSize(usage.used)}`
+    })
+    .catch((error) => {
+      node.textContent = `网盘已用：读取失败（${driveErrorText(error)}）`
+    })
+}
+
 el.avatar.addEventListener('click', () => {
   // 群头像入口关闭：群资料在「会话设置 → 群资料」里改，点顶栏头像不再跳资料页
   if (state.view === 'chat' && activeContact()?.kind === 'group') return
@@ -5714,8 +7344,25 @@ el.avatar.addEventListener('click', () => {
 // 落盘兜底（P2）：防抖最多攒 400ms，页面隐藏/关闭前必须立刻写，
 // 否则移动端切后台被系统杀掉会丢掉最后一两条消息。
 window.addEventListener('pagehide', () => flushPersist())
+// B4：退后台 1 秒后收缩已挂载行（延迟避免快速切页误伤）；回前台恢复阅读位置
+let hideShrinkTimer = null
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) flushPersist()
+  if (document.hidden) {
+    flushPersist()
+    if (hideShrinkTimer) clearTimeout(hideShrinkTimer)
+    hideShrinkTimer = setTimeout(() => {
+      hideShrinkTimer = null
+      if (!document.hidden) return
+      if (state.view !== 'chat') return
+      shrinkChatView('hide')
+    }, 1000)
+    return
+  }
+  if (hideShrinkTimer) {
+    clearTimeout(hideShrinkTimer)
+    hideShrinkTimer = null
+  }
+  if (chatView) chatView.restoreShrinkView()
 })
 
 // CSP 违规观测：启动时只注册一次（不能放进 render，否则会重复挂监听）；
@@ -5729,14 +7376,18 @@ applyChatBackground()
 void probeLocalFs().then(() => {
   render()
 })
-void listStickers()
-  .then((rows) => {
-    state.stickers = rows
-    render()
-  })
-  .catch(() => {})
+// 表情懒加载（0.8.3 A2）：默认不预热，第一次打开表情面板才读 IndexedDB；
+// pod.debug.stickersLazy=0 时回退旧行为（启动全量读、常驻内存）
+if (!STICKERS_LAZY) {
+  void ensureStickersLoaded()
+    .then(() => render())
+    .catch(() => {})
+}
 // 联系人集合（旧版单对话缓存会在这里被迁移成第一个联系人）
 initContacts()
 render()
 setConn(state.token ? 'connecting' : 'offline')
 if (state.token) void connect()
+// 启动时已有 token：探测一次 /info，把协议版本补上（决定「网盘」tab 是否显示）；
+// 探测失败不影响使用，协议未知时 tab 先显示
+if (state.token) ensureServerName()

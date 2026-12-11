@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { MAX_DURATION_MS, isVoiceSupported, startRecording } from '../web/voice.mjs'
+import { MAX_DURATION_MS, isVoiceSupported, startRecording } from '../web/build/voice/voice.js'
 
 const MIME_PRIORITY = [
   'audio/webm;codecs=opus',

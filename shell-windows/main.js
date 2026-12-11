@@ -250,6 +250,8 @@ function createWindow() {
       //   2) 两者同时存在时，preload 会被静默跳过、且不报错（实测）
       // 安全性由 contextIsolation + 最小 IPC 接口保证：界面只加载自带静态页
       sandbox: false,
+      // 聊天界面不需要拼写检查，关闭可少一份字典与拼写服务常驻（内存优化 A3）
+      spellcheck: false,
       preload: path.join(__dirname, 'preload.js'),
     },
   })

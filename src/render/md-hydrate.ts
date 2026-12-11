@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // 富文本水合入口：一条消息渲染成 HTML 之后，把公式占位与代码块懒加载成最终形态。
 //
 // 调用方（message-rows.mjs）只做 `void hydrateRichContent(node)`，不等待、不影响首屏；
@@ -5,8 +6,8 @@
 //
 // 非浏览器环境（Node 单测 / fake DOM）：root 没有 querySelectorAll 或没有 document 时直接返回空统计。
 
-import { hydrateMath } from './md-math.mjs'
-import { hydrateCode } from './md-highlight.mjs'
+import { hydrateMath } from './md-math.js'
+import { hydrateCode } from './md-highlight.js'
 
 function emptyMathStats() {
   return { rendered: 0, failed: 0 }

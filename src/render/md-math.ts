@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // 公式水合：把 markdown.mjs 输出的占位节点懒加载 KaTeX 后渲染成真实公式。
 //
 // 占位形态（renderer 输出）：
@@ -10,9 +11,18 @@
 //
 // 为什么懒加载：首屏没有公式时不付 KaTeX 的解析/字体成本；vendor 是本地文件，离线可用。
 
-const KATEX_JS = new URL('./vendor/katex/katex.min.js', import.meta.url).href
-const KATEX_CSS = new URL('./vendor/katex/katex.min.css', import.meta.url).href
+const KATEX_JS = assetUrl('./vendor/katex/katex.min.js')
+const KATEX_CSS = assetUrl('./vendor/katex/katex.min.css')
 
+/**
+ * 资源 URL 基于页面文档解析：构建产物在 web/build/ 下，比源码深一层，
+ * 用 import.meta.url 会算到 web/build/vendor（不存在）。
+ * 非浏览器环境（单测）没有 document.baseURI，退回一个占位基址。
+ */
+function assetUrl(relative) {
+  const base = typeof document !== 'undefined' && document.baseURI ? document.baseURI : 'http://localhost/'
+  return new URL(relative, base).href
+}
 /** KaTeX 加载 Promise（成功/失败都缓存，避免重复注入和重试风暴）。 */
 let katexPromise = null
 

@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 /**
  * 聊天页持久 DOM 组件（ChatView）。
  *
@@ -33,12 +34,19 @@
  *   state                                 只读：status/typing/pending/pendingMentions/pendingVoice(ByChat)/stickers/stickerPanel/draft/relayAccount
  */
 
+import { planDomTrim, planShrinkRange, resolveMaxRows } from '../../core/messages/chat-window.js'
+
 /** 距底多少像素以内算“贴底”。 */
 const NEAR_BOTTOM_PX = 60
 /** 距顶多少像素以内触发“加载更早”。 */
 const TOP_LOAD_PX = 80
-/** 同时挂载的消息行上限；超过就按当前视口决定卸载哪一头。 */
-const MAX_MOUNTED_ROWS = 200
+/** 同时挂载的消息行上限默认值；超过就按当前视口决定卸载哪一头。
+ *  B1：实际值由 localStorage 的 `pod.debug.maxRows` 覆盖（0=不裁剪，仅调试；默认仍 200）。 */
+const DEFAULT_MAX_MOUNTED_ROWS = 200
+/** 距底多少像素内开始把 droppedTailKeys 里被卸载的行补回 DOM。 */
+const TAIL_RESTORE_PX = 1200
+/** 每次补回尾部的最多条数（与首屏窗口一致）。 */
+const TAIL_RESTORE_BATCH = 40
 /** 首屏窗口默认值（可用 localStorage 的 pod.debug.chatWindow 覆盖，0=全量）。 */
 const DEFAULT_CHAT_WINDOW = 40
 /** onNeedOlder 的触发节流，避免一次滚动连发多页请求。 */
@@ -117,6 +125,16 @@ function contentSignature(message) {
  */
 export function createChatView(ctx) {
   const deps = ctx && typeof ctx === 'object' ? ctx : {}
+
+  /** B2：图片懒加载观察者的清理钩子（由 message-rows 注入；未注入时 no-op）。 */
+  function releaseRowImages(node) {
+    if (!node || typeof deps.releaseLazyImages !== 'function') return
+    try {
+      deps.releaseLazyImages(node)
+    } catch {
+      // 清理失败不影响卸载行
+    }
+  }
   if (typeof deps.makeNode !== 'function') throw new Error('createChatView: ctx.makeNode 缺失')
   const make = deps.makeNode
   const buildRow = typeof deps.buildRow === 'function'
@@ -157,7 +175,13 @@ export function createChatView(ctx) {
     /** onNeedOlder 节流时间戳 */
     lastOlderAt: 0,
     /** 被上限从顶部卸载的 key（droppedTop() 返回条数；prepend 回来时删掉） */
-    droppedKeys: new Set(),
+    droppedTopKeys: new Set(),
+    /** 被上限从底部卸载的 key（B1：滚回底部时由 restoreTail 分批补回） */
+    droppedTailKeys: new Set(),
+    /** B4：离开/退后台收缩后的锚点 key（非贴底时记住阅读位置，回来时恢复） */
+    shrinkAnchorKey: '',
+    /** B4：收缩时锚点行相对列表顶部的像素位置 */
+    shrinkAnchorOffset: 0,
     /** scrollToBottom() 显式请求：即使用户刚上滑也要滚到底 */
     forceBottom: false,
   }
@@ -269,6 +293,15 @@ export function createChatView(ctx) {
     const size = Number.parseInt(raw, 10)
     if (!Number.isFinite(size)) return DEFAULT_CHAT_WINDOW
     return size > 0 ? size : 0
+  }
+
+  /**
+   * DOM 挂载行上限（B1）。
+   * 默认 200；`pod.debug.maxRows` 可覆盖，0 = 不裁剪（仅调试，内存会涨）。
+   * 非法值回默认，避免一次错误配置把上限变成负数。
+   */
+  function readMaxRows() {
+    return resolveMaxRows(readDebugKey('pod.debug.maxRows'), DEFAULT_MAX_MOUNTED_ROWS)
   }
 
   /** 显示开关归一化：默认都显示；显式 false 才关。 */
@@ -460,16 +493,27 @@ export function createChatView(ctx) {
     return tailAnchor()
   }
 
-  function removeRowEntry(entry, droppedFromTop = false) {
+  /**
+   * 卸载一行，并记进对应的"已卸载但内存里还有"集合。
+   * side='top'：窗口起点之前，loadOlderMessages 会用 olderFromMemory 补回；
+   * side='bottom'：窗口终点之后，restoreTail 在滚回底部时分批补回（B1 修复的缺行问题）。
+   */
+  function removeRowEntry(entry, side = '') {
     const key = entry.node.dataset ? entry.node.dataset.key : ''
+    releaseRowImages(entry.node)
     entry.node.remove()
     if (key) rows.delete(key)
-    if (droppedFromTop && key) self.droppedKeys.add(key)
+    if (!key) return
+    if (side === 'top') self.droppedTopKeys.add(key)
+    else if (side === 'bottom') self.droppedTailKeys.add(key)
   }
 
   /** 清空消息行 + typing + 空状态（只在整个窗口重建/切换会话时用）。 */
   function clearRows() {
-    for (const entry of rows.values()) entry.node.remove()
+    for (const entry of rows.values()) {
+      releaseRowImages(entry.node)
+      entry.node.remove()
+    }
     rows.clear()
     hideTypingRow()
     hideEmptyRow()
@@ -566,6 +610,8 @@ export function createChatView(ctx) {
     self.stick = readNearBottom()
     self.lastScrollTop = list.scrollTop
     if (list.scrollTop < TOP_LOAD_PX) maybeRequestOlder()
+    // B1：用户往回滚（接近底部）时，把停顶期间从底部卸载的行分批补回
+    if (self.droppedTailKeys.size > 0 && !self.stick) scheduleRestoreTail()
     updateScrollButton()
   }
 
@@ -632,43 +678,219 @@ export function createChatView(ctx) {
     updateEmptyRow()
   }
 
-  // ── 高度上限：卸载时保持当前可视区 ────────────────────
+  // ── 高度上限：卸载时保持当前可视区（B1）──────────────
   /**
-   * 挂载行 > 200 时卸载：
-   *   - 贴底：从顶部卸（用户在看最新的，历史可以之后再加载回来）；
-   *   - 停在顶部：从底部卸（当前视口不动）；
-   *   - 停在中间：也从顶部卸，但同步 `scrollTop -= 卸载高度` 保住视口。
-   * 顶部卸载的 key 记进 droppedKeys，供 app.js 的 loadOlderMessages 判断“内存里还有更早的”。
-   * 底部卸载是实现要点允许的取舍：停顶时用户看不到底部，代价是临时缺口（见交付报告的风险说明）。
+   * 挂载行超过上限时卸载。方向由纯函数 `planDomTrim` 决定（可单测）：
+   *   - prepend：一律从底部卸，保护刚加载进来的历史页（修 R2：以前先补偿 scrollTop，
+   *     再裁剪时被误判成"不在顶部"，刚插入的页会被立刻从顶部裁掉，表现为上滑抖动/反复加载）；
+   *   - append：停在顶部时从底部卸（用户在看历史，别动视口上方），否则从顶部卸；
+   *   - scroll/sync：贴底→顶部卸；停顶→底部卸；中段→顶部卸并补偿 scrollTop。
+   * 底部卸载的行记进 droppedTailKeys，滚回底部时由 restoreTail 补回（修 R1：以前不记录也不补回）。
    */
-  function trimDomExcess() {
-    if (rows.size <= MAX_MOUNTED_ROWS) return
-    const atBottom = readNearBottom()
-    const atTop = list.scrollTop < TOP_LOAD_PX
-    if (!atBottom && atTop) {
-      while (rows.size > MAX_MOUNTED_ROWS) {
+  function trimDomExcess(intent = 'scroll') {
+    const maxRows = readMaxRows()
+    if (maxRows <= 0 || rows.size <= maxRows) return
+    const plan = planDomTrim({
+      mounted: rows.size,
+      maxRows,
+      atTop: list.scrollTop < TOP_LOAD_PX,
+      atBottom: readNearBottom(),
+      intent,
+    })
+    if (plan.side === 'none' || plan.remove <= 0) return
+    if (plan.side === 'bottom') {
+      for (let i = 0; i < plan.remove; i += 1) {
         const node = lastRowNode()
         if (!node) break
         const entry = rowEntryOf(node)
         if (!entry) break
-        removeRowEntry(entry)
+        removeRowEntry(entry, 'bottom')
       }
-      // 卸载行会改变离底距离，按钮显隐要跟着重算
+      // 底部卸载改变离底距离，按钮显隐跟着重算
       updateScrollButton()
       return
     }
+    const remove = Math.min(plan.remove, rows.size)
+    const atBottom = readNearBottom()
     const beforeHeight = list.scrollHeight
-    while (rows.size > MAX_MOUNTED_ROWS) {
+    for (let i = 0; i < remove; i += 1) {
       const node = firstRowNode()
       if (!node) break
       const entry = rowEntryOf(node)
       if (!entry) break
-      removeRowEntry(entry, true)
+      removeRowEntry(entry, 'top')
     }
     const delta = list.scrollHeight - beforeHeight
     if (atBottom) scheduleScrollBottom()
     else if (delta !== 0) list.scrollTop += delta
     updateScrollButton()
+  }
+
+  /**
+   * 把 droppedTailKeys 里被卸载的尾部行补回 DOM（B1）。
+   * 从最后一条挂载消息之后按顺序取，最多一批 40 条；视口在补入区上方，所以不改变
+   * 当前阅读位置；补完再调用 trimDomExcess 控制总行数（中段会顶部卸载并补偿）。
+   */
+  /**
+   * 取下一批要补回的尾部消息（B1）。
+   *
+   * 为什么按 droppedTailKeys 而不是按"最后一条挂载消息"往后找：停顶期间若又收到新消息，
+   * 最后一条挂载行会变成新消息，缺口反而在它前面；按 key 集合补才稳。
+   * 顺序按 self.messages 的快照，保证补回后 DOM 顺序正确。
+   */
+  function nextDroppedTailBatch() {
+    const page = []
+    if (self.droppedTailKeys.size === 0) return page
+    for (const message of chatMessages(self.messages)) {
+      const key = String(keyOf(message))
+      if (!self.droppedTailKeys.has(key)) continue
+      page.push(message)
+      if (page.length >= TAIL_RESTORE_BATCH) break
+    }
+    return page
+  }
+
+  function restoreTail() {
+    if (self.destroyed || !self.mounted) return 0
+    if (self.droppedTailKeys.size === 0) return 0
+    const page = nextDroppedTailBatch()
+    if (page.length === 0) {
+      // 快照里已经找不到这些 key（切换会话/数据被裁）：清掉集合，避免反复空转
+      self.droppedTailKeys.clear()
+      return 0
+    }
+    let added = 0
+    const wasStick = self.stick
+    for (const message of page) {
+      const key = String(keyOf(message))
+      self.droppedTailKeys.delete(key)
+      if (rows.has(key)) continue
+      const node = makeRow(message)
+      const ref = findInsertRef(message)
+      if (ref) list.insertBefore(node, ref)
+      else list.append(node)
+      rows.set(key, makeEntry(node, message))
+      added += 1
+    }
+    if (added > 0) {
+      trimDomExcess('scroll')
+      refreshTypingRow()
+      updateEmptyRow()
+      // 补回的行在视口下方，视口位置不变；但如果用户原本贴底，要重新落底
+      if (wasStick) scheduleScrollBottom()
+      updateScrollButton()
+    }
+    return added
+  }
+
+  /** 滚回底部方向时补尾部；距底还远就等下一次 scroll，避免在顶部就把底部行全建回来。 */
+  let tailRestoreRaf = 0
+  function scheduleRestoreTail() {
+    if (self.destroyed || tailRestoreRaf) return
+    tailRestoreRaf = requestAnimationFrame(() => {
+      tailRestoreRaf = 0
+      if (self.destroyed || !self.mounted) return
+      if (self.droppedTailKeys.size === 0) return
+      if (!self.stick) {
+        const maxScroll = list.scrollHeight - list.clientHeight
+        if (maxScroll - list.scrollTop > TAIL_RESTORE_PX) return
+      }
+      restoreTail()
+    })
+  }
+
+  /** 显式"回到最新"前把所有被卸载的尾部行补回，保证落底就是真正的最新消息。 */
+  function restoreTailAll() {
+    for (let guard = 0; guard < 20; guard += 1) {
+      if (self.droppedTailKeys.size === 0 || self.destroyed) return
+      if (restoreTail() === 0) return
+    }
+  }
+
+  // ── B4：离开聊天页/退后台时收缩已挂载行 ───────────────
+  /** 视口内第一条消息行（收缩锚点）：返回 { entry, offset }，offset = 行顶到列表视口顶的距离。 */
+  function firstVisibleRow() {
+    const listRect = list.getBoundingClientRect()
+    for (let node = list.firstElementChild; node; node = node.nextElementSibling) {
+      const entry = rowEntryOf(node)
+      if (!entry) continue
+      const rect = node.getBoundingClientRect()
+      if (rect.bottom > listRect.top + 1) return { entry, offset: rect.top - listRect.top }
+    }
+    return null
+  }
+
+  /**
+   * B4：把已挂载行收缩到 keep 条（离开聊天页/退后台时调用）。
+   *
+   * - 贴底：保留最后 keep 行，回来时直接滚底；
+   * - 非贴底：以当前第一条可见行为锚点保留 keep 行，并调整 scrollTop 让它留在原位置；
+   *   锚点 key/像素位置记进 self，attach/重新 mount 时由 restoreShrinkView 恢复。
+   * 只卸载 DOM 行并记入 droppedTop/droppedTail，不动 self.messages；回来上滑/下滑时按 B1 的逻辑补回。
+   * @returns {number} 实际卸载的行数
+   */
+  function shrinkRows(keep = readWindowSize() || DEFAULT_CHAT_WINDOW) {
+    if (self.destroyed || !self.mounted) return 0
+    const rawKeep = Math.floor(Number(keep))
+    const target = Number.isFinite(rawKeep) && rawKeep > 0 ? rawKeep : DEFAULT_CHAT_WINDOW
+    if (rows.size <= target) return 0
+    const atBottom = readNearBottom()
+    const visible = atBottom ? null : firstVisibleRow()
+    const all = rowsInOrder()
+    const anchorIndex = visible
+      ? Math.max(0, all.findIndex((entry) => entry === visible.entry))
+      : 0
+    const range = planShrinkRange(all.length, target, anchorIndex, atBottom)
+    const start = Math.min(range.start, all.length)
+    const end = Math.min(range.end, all.length)
+    for (let i = 0; i < start; i += 1) removeRowEntry(all[i], 'top')
+    for (let i = end; i < all.length; i += 1) removeRowEntry(all[i], 'bottom')
+    if (start === 0 && end === all.length) return 0
+    self.stick = atBottom
+    self.shrinkAnchorKey = ''
+    self.shrinkAnchorOffset = 0
+    if (atBottom) {
+      list.scrollTop = list.scrollHeight
+    } else if (visible) {
+      // 卸载锚点上方/下方的行后，重新把锚点行放回原来的相对位置
+      const anchorKey = String(keyOf(visible.entry.message))
+      const anchorEntry = rows.get(anchorKey)
+      if (anchorEntry) {
+        const listRect = list.getBoundingClientRect()
+        const current = anchorEntry.node.getBoundingClientRect().top - listRect.top
+        list.scrollTop += current - visible.offset
+        self.shrinkAnchorKey = anchorKey
+        self.shrinkAnchorOffset = Math.max(0, anchorEntry.node.getBoundingClientRect().top - listRect.top)
+      }
+    }
+    self.lastScrollTop = list.scrollTop
+    refreshTypingRow()
+    updateEmptyRow()
+    updateScrollButton()
+    return all.length - (end - start)
+  }
+
+  /**
+   * B4：恢复收缩后的阅读位置（attach/重新 mount/回前台时调用）。
+   * 行数不回补到收缩前——保持收缩后的轻量窗口，用户继续上滑时再按页加载。
+   * @returns {boolean} 是否恢复了锚点
+   */
+  function restoreShrinkView() {
+    if (self.destroyed || !self.mounted) return false
+    if (!self.shrinkAnchorKey) return false
+    const key = self.shrinkAnchorKey
+    const offset = self.shrinkAnchorOffset
+    self.shrinkAnchorKey = ''
+    self.shrinkAnchorOffset = 0
+    const entry = rows.get(key)
+    if (!entry) return false
+    const listRect = list.getBoundingClientRect()
+    const current = entry.node.getBoundingClientRect().top - listRect.top
+    list.scrollTop += current - offset
+    self.lastScrollTop = list.scrollTop
+    self.stick = readNearBottom()
+    updateScrollButton()
+    return true
   }
 
   // ── 窗口渲染 / 增量更新 ──────────────────────────────
@@ -702,6 +924,7 @@ export function createChatView(ctx) {
     // 1) 删掉已不在目标窗口里的行
     for (const [key, entry] of Array.from(rows.entries())) {
       if (targetKeys.has(key)) continue
+      releaseRowImages(entry.node)
       entry.node.remove()
       rows.delete(key)
     }
@@ -725,7 +948,12 @@ export function createChatView(ctx) {
       }
       nextRef = entry.node
     }
-    trimDomExcess()
+    // 同步进来的行已经挂载：清掉"已卸载但内存里有"集合里的同名 key，避免后续重复补回
+    for (const key of targetKeys) {
+      self.droppedTopKeys.delete(key)
+      self.droppedTailKeys.delete(key)
+    }
+    trimDomExcess('sync')
     refreshTypingRow()
     updateEmptyRow()
     if (self.stick) scheduleScrollBottom()
@@ -740,13 +968,16 @@ export function createChatView(ctx) {
       updateMessage(message)
       return false
     }
+    // B1：如果之前停顶时把尾部卸载过，先补回来；否则新消息会追加在缺口之后，缺口永远留在中间
+    if (self.droppedTailKeys.size > 0) restoreTailAll()
     const node = makeRow(message)
     const anchor = tailAnchor()
     if (anchor) list.insertBefore(node, anchor)
     else list.append(node)
     rows.set(key, makeEntry(node, message))
-    self.droppedKeys.delete(key)
-    trimDomExcess()
+    self.droppedTopKeys.delete(key)
+    self.droppedTailKeys.delete(key)
+    trimDomExcess('append')
     updateEmptyRow()
     if (self.stick) scheduleScrollBottom()
     // 新消息把离底距离拉大：贴底会由 rAF 补滚，非贴底要让按钮立即出现
@@ -770,13 +1001,16 @@ export function createChatView(ctx) {
         return false
       }
     }
+    // B1：尾部有缺口时先补回，否则按 (at,seq) 插入的新消息会排在缺口前面，缺口留在中间
+    if (self.droppedTailKeys.size > 0) restoreTailAll()
     const node = makeRow(message)
     const ref = findInsertRef(message)
     if (ref) list.insertBefore(node, ref)
     else list.append(node)
     rows.set(key, makeEntry(node, message))
-    self.droppedKeys.delete(key)
-    trimDomExcess()
+    self.droppedTopKeys.delete(key)
+    self.droppedTailKeys.delete(key)
+    trimDomExcess('append')
     updateEmptyRow()
     if (self.stick) scheduleScrollBottom()
     updateScrollButton()
@@ -833,6 +1067,7 @@ export function createChatView(ctx) {
     }
     const node = makeRow(message)
     if (node.dataset) node.dataset.key = key
+    releaseRowImages(oldNode)
     list.replaceChild(node, oldNode)
     entry.node = node
     entry.message = message
@@ -884,7 +1119,8 @@ export function createChatView(ctx) {
       if (ref) list.insertBefore(node, ref)
       else list.append(node)
       rows.set(key, makeEntry(node, message))
-      self.droppedKeys.delete(key)
+      self.droppedTopKeys.delete(key)
+      self.droppedTailKeys.delete(key)
     }
     // 重复 key 只更新内容（不再单独补偿，高度差统一在下面算）
     for (const message of touched) updateRow(message, false)
@@ -892,7 +1128,8 @@ export function createChatView(ctx) {
     if (!atBottom) list.scrollTop = beforeTop + grown
     // 一页加载完成：解除 loading，下一次滚动/布局检查再决定要不要继续
     self.loadingOlder = false
-    trimDomExcess()
+    // B1：prepend 一律从底部卸载——保护刚插入的历史页，避免"补偿后误判不在顶部"把它裁掉
+    trimDomExcess('prepend')
     refreshTypingRow()
     updateEmptyRow()
     if (atBottom) scheduleScrollBottom()
@@ -909,7 +1146,10 @@ export function createChatView(ctx) {
     const previousTop = list.scrollTop
     self.messages = Array.isArray(messages) ? messages : []
     clearRows()
-    self.droppedKeys.clear()
+    self.droppedTopKeys.clear()
+    self.droppedTailKeys.clear()
+    self.shrinkAnchorKey = ''
+    self.shrinkAnchorOffset = 0
     self.loadingOlder = false
     renderWindow(messages)
     self.mounted = true
@@ -956,7 +1196,10 @@ export function createChatView(ctx) {
       const key = entry.node.dataset ? entry.node.dataset.key : ''
       return (key && snapshot.get(key)) || entry.message
     })
-    for (const entry of entries) entry.node.remove()
+    for (const entry of entries) {
+      releaseRowImages(entry.node)
+      entry.node.remove()
+    }
     rows.clear()
     hideTypingRow()
     hideEmptyRow()
@@ -1262,7 +1505,10 @@ export function createChatView(ctx) {
       self.lastOlderAt = 0
       self.stick = true
       self.lastScrollTop = 0
-      self.droppedKeys.clear()
+      self.droppedTopKeys.clear()
+      self.droppedTailKeys.clear()
+      self.shrinkAnchorKey = ''
+      self.shrinkAnchorOffset = 0
       clearRows()
       renderWindow(messages)
       self.mounted = true
@@ -1276,8 +1522,15 @@ export function createChatView(ctx) {
     }
 
     // 同会话重复 mount：不重建消息行
-    if (avatarsChanged) refreshRows()
-    else syncMessages(messages)
+    if (self.shrinkAnchorKey) {
+      // B4：从后台/其它页回来——保持收缩后的轻量窗口，只恢复阅读位置（不把 200 行拉回来）
+      if (avatarsChanged) refreshRows()
+      restoreShrinkView()
+    } else if (avatarsChanged) {
+      refreshRows()
+    } else {
+      syncMessages(messages)
+    }
     self.mounted = true
     refreshChrome()
     if (self.stick) scheduleScrollBottom()
@@ -1347,7 +1600,10 @@ export function createChatView(ctx) {
       scrollRaf = 0
     }
     clearRows()
-    self.droppedKeys.clear()
+    self.droppedTopKeys.clear()
+    self.droppedTailKeys.clear()
+    self.shrinkAnchorKey = ''
+    self.shrinkAnchorOffset = 0
     pendingVoiceRef = null
     pendingVoiceAudio = null
     pendingVoicePlayBtn = null
@@ -1437,10 +1693,26 @@ export function createChatView(ctx) {
     setVoiceRecording,
     updateVoiceTick,
     isNearBottom: readNearBottom,
-    scrollToBottom: () => scheduleScrollBottom(true),
+    scrollToBottom: () => {
+      // B1：落底前先把被卸载的尾部行补回，否则"回到最新"会停在倒数第 N 条
+      restoreTailAll()
+      scheduleScrollBottom(true)
+    },
     /** 当前挂载的消息行数（诊断用；不含 typing/空状态节点） */
     mountedCount: () => rows.size,
-    /** 被顶部上限卸载的条数（>0 说明内存里还有更早的可以直接 loadOlder） */
-    droppedTop: () => self.droppedKeys.size,
+    /** 首屏窗口大小（诊断用；调试键 pod.debug.chatWindow 可覆盖） */
+    windowSize: () => readWindowSize(),
+    /** 当前 DOM 行上限（诊断用；调试键 pod.debug.maxRows 可覆盖，0=不裁剪） */
+    maxRows: () => readMaxRows(),
+    /** 被顶部上限卸载、但内存里还有的条数（>0 说明可以直接 loadOlder） */
+    droppedTop: () => self.droppedTopKeys.size,
+    /** 被底部上限卸载、滚回底部时可补回的条数（B1） */
+    droppedTail: () => self.droppedTailKeys.size,
+    /** B4：把已挂载行收缩到 keep 条（离开聊天页/退后台时调用；返回实际卸载行数） */
+    shrinkRows: (keep) => shrinkRows(keep),
+    /** B4：恢复收缩后的阅读位置（从后台/其它页回来时调用） */
+    restoreShrinkView: () => restoreShrinkView(),
+    /** B4：是否还有待恢复的收缩锚点（诊断用） */
+    shrinkAnchor: () => self.shrinkAnchorKey,
   }
 }

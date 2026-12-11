@@ -6,14 +6,17 @@
 //      逐字一致，且紧跟 charset、位于第一个 <link>/<script> 之前——CSP meta 只对
 //      其后的资源生效，位置错了等于形同虚设；
 //   3) index.html 不再有内联脚本、<style>、on* 事件属性、eval 类代码；
-//   4) web/ 下所有 js/mjs（含 vendor 的 KaTeX/Prism）没有 eval / new Function /
-//      document.write；boot-check.js 是 ES5 classic 脚本（老内核也要能解析，
-//      才轮得到它显示「浏览器版本过低」提示）。
+//   4) 全站源码（src/ 的 TS、web/boot-check.js、web/vendor 的第三方库）没有 eval /
+//      new Function / document.write；boot-check.js 是 ES5 classic 脚本（老内核也要能
+//      解析，才轮得到它显示「浏览器版本过低」提示）。
+//
+// 注意：TS 迁移后源码在 src/，web/build/ 是构建产物（由 src 生成），
+// 本测试扫「手写源码」，构建产物不重复扫。
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readdirSync, readFileSync } from 'node:fs'
 
-import { CSP_POLICY } from '../web/csp.mjs'
+import { CSP_POLICY } from '../web/build/csp/policy.js'
 
 // 方案 §3.2 的定稿字符串：单行、指令间 "; " 分隔、无尾分号、顺序固定。
 // 这里再写一遍，任何一侧改动都会让断言失败，防止「改一处漏一处」。
@@ -86,20 +89,32 @@ function stripCommentLines(source) {
     .join('\n')
 }
 
-/** 递归列出 web/ 下所有 .js / .mjs（含 vendor、含 .min.js）。 */
-function listSourceFiles(dirUrl, prefix = '') {
+/** 递归列出某个目录下指定扩展名的文件。 */
+function listFiles(dirUrl, extensions, prefix = '') {
   const files = []
   for (const entry of readdirSync(dirUrl, { withFileTypes: true })) {
     const relative = prefix ? `${prefix}/${entry.name}` : entry.name
     if (entry.isDirectory()) {
-      files.push(...listSourceFiles(new URL(`${entry.name}/`, dirUrl), relative))
+      files.push(...listFiles(new URL(`${entry.name}/`, dirUrl), extensions, relative))
       continue
     }
-    if (/\.(?:js|mjs)$/i.test(entry.name)) {
+    const dot = entry.name.lastIndexOf('.')
+    if (dot >= 0 && extensions.includes(entry.name.slice(dot).toLowerCase())) {
       files.push({ relative, url: new URL(entry.name, dirUrl) })
     }
   }
   return files
+}
+
+const SRC_DIR = new URL('../src/', import.meta.url)
+
+/** 手写源码清单：src 下全部 .ts + web/boot-check.js + web/vendor 下的 .js / .mjs。 */
+function listHandWrittenSources() {
+  const fromSrc = listFiles(SRC_DIR, ['.ts']).map((file) => ({ ...file, relative: `src/${file.relative}` }))
+  const fromWeb = listFiles(WEB_DIR, ['.js', '.mjs']).filter(
+    (file) => file.relative === 'boot-check.js' || file.relative.startsWith('vendor/'),
+  )
+  return [...fromSrc, ...fromWeb]
 }
 
 // ── 策略字符串本身 ──────────────────────────────────────
@@ -171,7 +186,8 @@ test('第一个 <script> 引用 boot-check.js（内联检测脚本已外置）',
   const firstScriptTag = INDEX_HTML.match(/<script\b[^>]*>/i)?.[0] ?? ''
   assert.match(firstScriptTag, /\bsrc\s*=\s*["']\.\/boot-check\.js["']/i)
   assert.ok(INDEX_HTML.includes('<script src="./boot-check.js"></script>'))
-  assert.match(INDEX_HTML, /<script\s+type="module"\s+src="\.\/app\.js"><\/script>/i)
+  // 入口指向 TS 构建产物（构建产物不进仓库，构建链由 scripts/build.mjs 负责）
+  assert.match(INDEX_HTML, /<script\s+type="module"\s+src="\.\/build\/main\.js"><\/script>/i)
   assert.ok(readWeb('boot-check.js').length > 0, 'boot-check.js 必须存在')
 })
 
@@ -191,10 +207,12 @@ test('index.html 无内联脚本、无 <style>、无 on* 事件属性、无 eval
 
 // ── 全站源码静态扫描 ────────────────────────────────────
 
-test('web/ 下所有 js/mjs（含 vendor 的 KaTeX/Prism）无 eval / new Function / document.write', () => {
-  const files = listSourceFiles(WEB_DIR)
+test('手写源码（src TS + boot-check + vendor）无 eval / new Function / document.write', () => {
+  const files = listHandWrittenSources()
   const relativePaths = files.map((file) => file.relative)
-  assert.ok(files.length >= 15, `web/ 下源码文件数异常：${files.length}`)
+  assert.ok(files.length >= 18, `手写源码文件数异常：${files.length}`)
+  assert.ok(relativePaths.includes('src/main.ts'), '扫描范围必须覆盖 src/main.ts')
+  assert.ok(relativePaths.includes('boot-check.js'), '扫描范围必须覆盖 boot-check.js')
   assert.ok(relativePaths.includes('vendor/katex/katex.min.js'), '扫描范围必须覆盖 vendor KaTeX')
   assert.ok(relativePaths.includes('vendor/prism/prism.bundle.js'), '扫描范围必须覆盖 vendor Prism')
 
@@ -207,7 +225,7 @@ test('web/ 下所有 js/mjs（含 vendor 的 KaTeX/Prism）无 eval / new Functi
     const source = stripCommentLines(readFileSync(file.url, 'utf8'))
     for (const [label, pattern] of banned) {
       const match = source.match(pattern)
-      assert.equal(match, null, `web/${file.relative} 使用了被 CSP 禁止的 ${label}：${match?.[0] ?? ''}`)
+      assert.equal(match, null, `${file.relative} 使用了被 CSP 禁止的 ${label}：${match?.[0] ?? ''}`)
     }
   }
 })

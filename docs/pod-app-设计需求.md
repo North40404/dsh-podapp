@@ -242,7 +242,7 @@ Message   { seq, chatId, role, text, at }
 
 ### 9.1 总体布局
 
-**头像常驻左上，四个大类在底栏。**
+**头像常驻左上，五个大类在底栏。**
 
 ```
 ┌──────────────────────────────┐
@@ -262,11 +262,12 @@ Message   { seq, chatId, role, text, at }
 | **头像** | **左上，常驻** | 点击进入个人资料 |
 | **消息** | 底栏第 1 个 | 列出对话；点击进入对话页 |
 | **联系人** | 底栏第 2 个 | 列出联系人；点击查看用户资料 |
-| **动态** | 底栏第 3 个 | agent 发布的短动态（见 9.5） |
-| **设置** | 底栏第 4 个 | 杂项配置 |
+| **网盘** | 底栏第 3 个 | 账号网盘：上传、文件夹、分享；聊天附件可保存到网盘（见《网盘功能.md》） |
+| **动态** | 底栏第 4 个 | agent 发布的短动态（见 9.5） |
+| **设置** | 底栏第 5 个 | 杂项配置 |
 
 **Windows 与 Android 用同一套布局**（底栏 + 左上头像），不做左右分栏。
-四个大类是上限，不再增加。
+五个大类是上限，不再增加。
 
 ### 9.2 页面清单
 
@@ -373,7 +374,8 @@ B 的价值：让不实现 `POST /pair` 的第三方桥接也能接入本客户�
 
 | 能力 | 状态 |
 |---|---|
-| 四个 tab（消息/联系人/动态/设置） | ✅ |
+| 五个 tab（消息/联系人/网盘/动态/设置） | ✅ |
+| 网盘（0.9.0） | ✅ 上传/文件夹/分享、聊天附件保存到网盘；按账号 1 GB、单文件 100 MB |
 | 配对（配对码）＋凭证持久化 | ✅ 固定内部端口 17878 保证 localStorage 不丢 |
 | 收发消息、分段气泡、"…"气泡 15 秒超时 | ✅ |
 | 动态（本地笔记） | ✅ 纯本地，不经过桥接 |
@@ -625,16 +627,17 @@ App 内一键清空更安全（有二次确认）。
 
 ```
 开发位置：work_workspace/pod-app/
-├── web\                      界面（两端共用，随安装包分发）
-│   ├── index.html
-│   ├── app.js                路由、SSE、缓存、四个 tab
-│   └── style.css
+├── src\                      TypeScript 源码
+│   ├── main.ts               入口：路由、SSE、缓存、网盘、设置
+│   ├── core\                 纯逻辑（messages / files / drive / store）
+│   └── app\components\       聊天视图与消息行
+├── web\                      界面（index.html / style.css / vendor / build 产物）
+├── scripts\                  构建、测试、预览（node scripts/serve.mjs）
 ├── shell-windows\            Electron 主进程
 │   ├── main.js               窗口 / 托盘 / 内部服务器 / 开机自启
 │   ├── build-portable.mjs    组装 dist/Pod-win32-x64/Pod.exe
-│   ├── make-icon.mjs         生成托盘图标
 │   └── README.md
-├── serve.mjs                 浏览器预览用静态服务器
+├── shell-android\            安卓壳（WebView + JS 桥）
 └── README.md
 
 成品：<目录>\pod-app\Pod.exe（桌面快捷方式 Pod.lnk）

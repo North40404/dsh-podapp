@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // 阅读器纯函数：srcdoc 组装、base64 文本解码、渲染预算。
 //
 // 为什么单独成模块：这三件事都能在 Node 里单测（test/reader.test.mjs），

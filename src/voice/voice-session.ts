@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // 录音会话：录音引擎（voice.mjs）和聊天页之间的一层状态机。
 //
 // 为什么需要这一层：聊天页改成持久 DOM 后，录音状态不能再挂在 render() 的闭包里；
@@ -17,7 +18,7 @@ import {
   MAX_DURATION_MS as DEFAULT_MAX_DURATION_MS,
   isVoiceSupported as defaultIsVoiceSupported,
   startRecording as defaultStartRecording,
-} from './voice.mjs'
+} from './voice.js'
 
 /** 太短的录音多半是误触；沿用旧 app.js 的 500ms 阈值。 */
 const MIN_DURATION_MS = 500

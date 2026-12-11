@@ -12,12 +12,23 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { build, verifyFreshness } from '../scripts/build.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ELECTRON_DIST = path.join(HERE, 'node_modules', 'electron', 'dist')
 const OUT_ROOT = path.join(HERE, 'dist')
 const OUT = path.join(OUT_ROOT, 'Pod-win32-x64')
 let APP_DIR = path.join(OUT, 'resources', 'app')
+
+// 0. 先构建 TS：产物在 web/build/（不进仓库），并校验与源码一致，
+//    避免把旧 JS 打进便携壳。
+try {
+  build()
+  verifyFreshness()
+} catch (error) {
+  console.error(`构建失败：${error?.message ?? error}`)
+  process.exit(1)
+}
 
 if (!fs.existsSync(path.join(ELECTRON_DIST, 'electron.exe'))) {
   console.error(`找不到 Electron 运行时：${ELECTRON_DIST}`)

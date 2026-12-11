@@ -1,6 +1,6 @@
 {
   "name": "pod-shell-windows",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "Pod App 的 Windows 桌面壳（Electron）",
   "main": "main.js",

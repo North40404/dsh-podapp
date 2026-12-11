@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { archiveKey, pickOlder, splitOverflow } from '../web/archive.mjs'
+import { archiveKey, pickOlder, splitOverflow } from '../web/build/core/store/archive.js'
 
 /** 造一条归档用的消息：at 默认随 seq 递增，便于验证 (seq, at) 排序。 */
 const msg = (seq, at = seq * 1000) => ({ seq, chatId: 'c1', role: 'agent', text: `m${seq}`, at })

@@ -13,7 +13,7 @@ import {
   cspViolationEntry,
   formatCspViolations,
   pushCspViolation,
-} from '../web/csp-report.mjs'
+} from '../web/build/diagnostics/csp-report.js'
 
 /** 典型的 securitypolicyviolation 事件（字段名按 Chromium）。 */
 function makeEvent(overrides = {}) {

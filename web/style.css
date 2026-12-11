@@ -111,25 +111,6 @@ body {
   color: var(--danger);
 }
 
-/* 云端群文件：一行一个文件 */
-.file-row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-8);
-  padding: var(--sp-8) 0;
-  border-bottom: 1px solid var(--line);
-}
-.file-main {
-  flex: 1;
-  min-width: 0;
-}
-.file-name {
-  font-size: var(--fs-14);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* 会话设置：成员行与紧凑按钮 */
 .member-row {
   display: flex;
@@ -2168,4 +2149,583 @@ button.attach-download:hover {
   white-space: nowrap;
   word-break: normal;
   overflow-wrap: normal;
+}
+
+/* ══════════ 网盘（0.9.0 / 协议 3）══════════
+   只新增 .drive-* / .picker-* / .action-sheet* / .attach-menu* / .viewer-cloud，
+   不改动上面已有规则；视觉沿用现有设置页的圆角、细分割线与灰阶。 */
+
+/* ── 网盘页：工具栏 / 面包屑 / 搜索 / 列表 ─────────────── */
+.drive-page {
+  padding-bottom: 8px;
+}
+
+.drive-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px 8px;
+}
+
+.drive-usage {
+  margin-left: auto;
+  font-size: var(--fs-12);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.drive-crumb {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 12px 6px;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.drive-crumb::-webkit-scrollbar {
+  display: none;
+}
+
+.drive-crumb-item {
+  flex: none;
+  max-width: 180px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--radius-6);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--fs-13);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drive-crumb-item.current {
+  color: var(--text);
+  font-weight: 600;
+  cursor: default;
+}
+
+.drive-crumb-sep {
+  flex: none;
+  padding: 0 2px;
+  color: var(--muted);
+  font-size: var(--fs-12);
+}
+
+.drive-search-row {
+  padding: 0 12px 8px;
+}
+
+.drive-search {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-10);
+  background: #f7f8fa;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-13);
+  outline: none;
+}
+.drive-search:focus {
+  border-color: var(--accent);
+  background: #fff;
+}
+
+.drive-list {
+  border-top: 1px solid var(--line);
+}
+
+.drive-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.drive-row:hover {
+  background: #fafbfc;
+}
+
+.drive-icon {
+  flex: none;
+  width: 28px;
+  text-align: center;
+  font-size: var(--fs-18);
+  line-height: 1.2;
+}
+
+.drive-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.drive-name {
+  font-size: var(--fs-14);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drive-meta {
+  font-size: var(--fs-12);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drive-dots {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-18);
+  line-height: 1;
+  cursor: pointer;
+}
+.drive-dots:hover {
+  background: #f1f3f5;
+  color: var(--text);
+}
+
+.drive-loading,
+.drive-more {
+  padding: 16px 12px;
+  text-align: center;
+  font-size: var(--fs-12);
+  color: var(--muted);
+}
+
+.drive-error {
+  padding: 16px 12px;
+  text-align: center;
+}
+.drive-error .btn {
+  margin-top: 8px;
+}
+
+.drive-empty {
+  padding: 40px 16px 24px;
+  text-align: center;
+}
+.drive-empty-icon {
+  margin-bottom: 8px;
+  font-size: var(--fs-40);
+  line-height: 1;
+  color: #c3cad3;
+}
+.drive-empty .hint {
+  margin-top: 8px;
+}
+
+.drive-status {
+  padding: 0 12px;
+}
+
+/* ── 网盘 ⋮ 动作菜单 ──────────────────────────────────── */
+.drive-menu-root {
+  position: fixed;
+  inset: 0;
+  z-index: 1002;
+}
+.drive-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.16);
+}
+.drive-menu {
+  position: absolute;
+  min-width: 160px;
+  padding: 4px;
+  border-radius: var(--radius-12);
+  background: #fff;
+  box-shadow: 0 16px 44px rgba(15, 23, 42, 0.22);
+}
+.drive-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border: none;
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-14);
+  text-align: left;
+  cursor: pointer;
+}
+.drive-menu-item:hover {
+  background: #f3f4f6;
+}
+.drive-menu-item.danger {
+  color: var(--danger);
+}
+
+/* ── 网盘弹层（移动目标 / 分享对象）───────────────────── */
+.drive-sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1002;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.42);
+}
+.drive-sheet {
+  display: flex;
+  flex-direction: column;
+  width: min(420px, 100%);
+  max-height: min(72vh, 620px);
+  border-radius: var(--radius-14);
+  background: #fff;
+  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.28);
+  overflow: hidden;
+}
+.drive-sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 14px 8px;
+}
+.drive-sheet-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-15);
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drive-sheet-close,
+.picker-close {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 50%;
+  background: #f1f3f5;
+  color: #4b5563;
+  font-size: var(--fs-18);
+  line-height: 1;
+  cursor: pointer;
+}
+.drive-sheet-crumb,
+.picker-crumb {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 14px 8px;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+.drive-sheet-crumb::-webkit-scrollbar,
+.picker-crumb::-webkit-scrollbar {
+  display: none;
+}
+.drive-sheet-list {
+  flex: 1;
+  min-height: 80px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.drive-sheet-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+/* 文件夹/会话选择行（弹层内）与聊天 picker 共用 */
+.drive-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.drive-picker-row:hover {
+  background: #fafbfc;
+}
+.drive-picker-row.on {
+  background: rgba(59, 130, 246, 0.08);
+}
+.drive-picker-main {
+  flex: 1;
+  min-width: 0;
+}
+.drive-picker-name {
+  font-size: var(--fs-14);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.drive-pick-mark {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border: 1px solid #cbd5e1;
+  border-radius: 50%;
+  color: transparent;
+  font-size: var(--fs-12);
+  line-height: 18px;
+  text-align: center;
+}
+.drive-pick-mark.on {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+/* ── 聊天页「网盘文件」picker（底部全屏弹层）───────────── */
+.drive-picker-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1002;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.42);
+}
+.drive-picker {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 760px;
+  height: min(82vh, 720px);
+  border-radius: var(--radius-16) var(--radius-16) 0 0;
+  background: var(--panel);
+  box-shadow: 0 -8px 40px rgba(15, 23, 42, 0.24);
+  overflow: hidden;
+}
+.picker-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 14px 8px;
+}
+.picker-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+}
+.picker-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-15);
+  font-weight: 700;
+}
+.picker-search {
+  padding: 0 14px 8px;
+}
+.picker-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+.picker-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+}
+.picker-foot .hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.picker-foot-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ── 聊天附件长按 / 右键菜单 ──────────────────────────── */
+.attach-menu-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1003;
+  background: rgba(15, 23, 42, 0.18);
+}
+.attach-menu {
+  display: flex;
+  flex-direction: column;
+  min-width: 168px;
+  padding: 4px;
+  border-radius: var(--radius-12);
+  background: #fff;
+  box-shadow: 0 16px 44px rgba(15, 23, 42, 0.24);
+}
+.attach-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border: none;
+  border-radius: var(--radius-8);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-14);
+  text-align: left;
+  cursor: pointer;
+}
+.attach-menu-item:hover {
+  background: #f3f4f6;
+}
+/* 长按触发时的轻微高亮反馈 */
+.attach-menu-pressed {
+  background: #eef2f7 !important;
+}
+
+/* ── 图片查看器顶栏的「保存到网盘」云朵按钮（关闭按钮左侧）── */
+.viewer-cloud {
+  position: absolute;
+  top: 16px;
+  right: 68px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  cursor: pointer;
+}
+.viewer-cloud:hover {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+/* ── 聊天 `+` 菜单（底部动作面板）─────────────────────── */
+.action-sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1002;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.42);
+}
+.action-sheet {
+  width: 100%;
+  max-width: 760px;
+  padding: 8px 12px calc(12px + env(safe-area-inset-bottom));
+  border-radius: var(--radius-16) var(--radius-16) 0 0;
+  background: var(--panel);
+  box-shadow: 0 -8px 40px rgba(15, 23, 42, 0.24);
+}
+.action-sheet-title {
+  padding: 8px 4px 6px;
+  font-size: var(--fs-12);
+  color: var(--muted);
+  text-align: center;
+}
+.action-sheet-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 14px 12px;
+  border: none;
+  border-radius: var(--radius-10);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-15);
+  text-align: left;
+  cursor: pointer;
+}
+.action-sheet-item:hover {
+  background: #f3f4f6;
+}
+.action-sheet-item svg {
+  flex: none;
+  color: var(--muted);
+}
+.action-sheet-cancel {
+  width: 100%;
+  margin-top: 8px;
+  padding: 14px;
+  border: none;
+  border-radius: var(--radius-10);
+  background: #f1f3f5;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-15);
+  cursor: pointer;
+}
+
+/* ── 应用内输入/确认弹窗（替代 window.prompt/confirm）── */
+.prompt-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.prompt-box {
+  width: min(320px, 100%);
+  border-radius: var(--radius-14, 14px);
+  background: #fff;
+  padding: 18px 16px 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+}
+
+.prompt-title {
+  font-size: var(--fs-15);
+  color: var(--text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.prompt-input {
+  width: 100%;
+  margin-top: 12px;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-8, 8px);
+  padding: 9px 10px;
+  font: inherit;
+  font-size: var(--fs-15);
+  color: var(--text);
+  background: #fff;
+  outline: none;
+}
+
+.prompt-input:focus {
+  border-color: var(--accent, #2f6fed);
+}
+
+.prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
 }

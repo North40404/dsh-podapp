@@ -1,3 +1,4 @@
+// @ts-nocheck —— TS 迁移 P1 临时标记：本文件只做搬移，P2–P4 分阶段补类型后移除
 // Pod App 的内容安全策略（CSP）。
 //
 // 单一事实来源：web/index.html 里 <meta http-equiv="Content-Security-Policy">

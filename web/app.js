@@ -32,6 +32,7 @@ const TYPING_TIMEOUT_MS = 15_000
 import { archiveKey, pickOlder } from './archive.mjs'
 import { createChatView } from './chat-view.mjs'
 import { olderFromMemory, pageExhausted, trimProtected } from './chat-window.mjs'
+import { cspViolationEntry, formatCspViolations, pushCspViolation } from './csp-report.mjs'
 import { createRowBuilders } from './message-rows.mjs'
 import { renderMarkdown } from './markdown.mjs'
 import { hydrateRichContent } from './md-hydrate.mjs'
@@ -216,6 +217,8 @@ const state = {
     micTestAt: 0,
     // 加载缓存时一次性清理掉的重复消息条数（stripDuplicateMessages 接线）
     dedupeRemoved: 0,
+    // CSP 违规记录：启动时注册的违规监听写入，只保留最近 20 条（见 csp-report.mjs）
+    cspViolations: [],
   },
 }
 
@@ -5601,6 +5604,8 @@ function renderSettingsAbout() {
         `上次 mount ${state.debug.lastMountMs} ms · attach ${state.debug.lastAttachMs} ms`
         + ` · 首帧 ${state.debug.lastPaintMs} ms · 会话消息 ${state.debug.activeMsgCount} 条`
         + ` · 挂载行 ${state.debug.domRows}`),
+      // CSP 违规：无策略时不触发，固定显示「CSP 违规 0 条」，真机自查用
+      makeNode('div', { class: 'hint' }, formatCspViolations(state.debug.cspViolations)),
       makeNode('div', { class: 'hint' },
         `Markdown 渲染：${state.debug.mdEnabled ? '开' : '关'}（上限 ${state.debug.mdLimit} 字）`),
       state.debug?.lastError
@@ -5711,6 +5716,12 @@ el.avatar.addEventListener('click', () => {
 window.addEventListener('pagehide', () => flushPersist())
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) flushPersist()
+})
+
+// CSP 违规观测：启动时只注册一次（不能放进 render，否则会重复挂监听）；
+// 记录由诊断页（设置 → 关于 → 诊断）显示，最多保留最近 20 条。
+window.addEventListener('securitypolicyviolation', (event) => {
+  pushCspViolation(state.debug.cspViolations, cspViolationEntry(event))
 })
 
 applyChatBackground()

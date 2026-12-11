@@ -2,90 +2,13 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; media-src 'self' blob: data:; font-src 'self'; connect-src 'self' http: https:; frame-src 'self'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Pod</title>
     <link rel="icon" type="image/png" href="./icon.png" />
     <link rel="apple-touch-icon" href="./icon.png" />
     <link rel="stylesheet" href="./style.css" />
-    <script>
-      // 内核特性检测。
-      //
-      // 为什么不用 <script type="module"> 直接判断：老内核会直接语法报错，
-      // 用户看到的是一片白屏，连提示都没有。所以这段必须是**普通脚本**，
-      // 且只用最老的语法（var + function），保证任何浏览器都能执行。
-      //
-      // 基线：Chrome 88 / Android WebView 88（2021）。
-      ;(function () {
-        var problems = []
-
-        // 1) ES 模块：老内核连 script type=module 都不执行
-        try {
-          new Function('return import("data:text/javascript,export default 1")')
-        } catch (error) {
-          problems.push('ES 模块（import）')
-        }
-
-        // 2) async / await
-        try {
-          new Function('return (async function(){})()')
-        } catch (error) {
-          problems.push('async/await')
-        }
-
-        // 3) 可选链 ?.
-        try {
-          new Function('var a = {}; return a?.b')
-        } catch (error) {
-          problems.push('可选链（?.）')
-        }
-
-        // 4) 空值合并 ??
-        try {
-          new Function('var a = null; return a ?? 1')
-        } catch (error) {
-          problems.push('空值合并（??）')
-        }
-
-        // 5) CSS：flex gap 与 aspect-ratio
-        try {
-          if (!window.CSS || !CSS.supports || !CSS.supports('aspect-ratio', '1 / 1')) {
-            problems.push('CSS aspect-ratio')
-          }
-        } catch (error) {
-          problems.push('CSS.supports')
-        }
-
-        // 6) 运行环境能力
-        if (!window.fetch || !window.AbortController) {
-          problems.push('fetch / AbortController')
-        }
-        if (!window.indexedDB) {
-          problems.push('IndexedDB（文件库）')
-        }
-
-        if (problems.length === 0) return
-
-        // 直接把 body 换掉：不需要任何现代语法，保证能显示
-        function showNotice() {
-          var list = problems.join('、')
-          var ua = navigator.userAgent || ''
-          document.body.innerHTML =
-            '<div style="max-width:520px;margin:15vh auto;padding:0 20px;font-family:system-ui,-apple-system,sans-serif;line-height:1.7;color:#111827">' +
-            '<h2 style="font-size:18px;margin:0 0 12px">浏览器版本过低</h2>' +
-            '<p style="margin:0 0 8px;font-size:14px">Pod 需要 Chrome 88 及以上（或同代内核），当前环境缺少：</p>' +
-            '<p style="margin:0 0 12px;font-size:14px;color:#b45309">' + list + '</p>' +
-            '<p style="margin:0 0 8px;font-size:13px;color:#6b7280">安卓请更新「Android System WebView」或换用较新系统；桌面请升级浏览器后重试。</p>' +
-            '<p style="margin:0;font-size:12px;color:#9ca3af;word-break:break-all">UA: ' + ua + '</p>' +
-            '</div>'
-        }
-
-        if (document.readyState === 'loading') {
-          document.addEventListener('DOMContentLoaded', showNotice)
-        } else {
-          showNotice()
-        }
-      })()
-    </script>
+    <script src="./boot-check.js"></script>
   </head>
   <body>
     <div id="app">

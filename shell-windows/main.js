@@ -19,11 +19,23 @@ const DEV_WEB = path.join(__dirname, '..', 'web')
 const WEB_ROOT = fs.existsSync(LOCAL_WEB) ? LOCAL_WEB : DEV_WEB
 const MIME = {
   '.html': 'text/html; charset=utf-8',
+  // .js 与 .mjs 都必须是 JS MIME：app.js 是 type=module，它 import 的 ./*.mjs
+  // 一旦被当成 application/octet-stream，整棵模块图直接加载失败（白壳、无交互）。
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  // KaTeX 的字体：MIME 不对时部分内核会拒绝解码（公式显示成方块）
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
 }
 
 const BOOT_LOG = require('node:path').join(__dirname, 'boot.log')

@@ -35,7 +35,8 @@ import { DriveApiError, createDriveClient } from './core/drive/client.js'
 import { createChatView } from './app/components/chat-view.js'
 import { olderFromMemory, pageExhausted, trimProtected } from './core/messages/chat-window.js'
 import { cspViolationEntry, formatCspViolations, pushCspViolation } from './diagnostics/csp-report.js'
-import { cacheBytes, parseLimit, planEvictions } from './core/files/url-cache.js'
+import { applyContentVisibility, CONTENT_VISIBILITY_DEBUG_KEY, parseContentVisibility } from './diagnostics/content-visibility.js'
+import { cacheBytes, parseLimit, planEvictions, planIdleRelease, refsOf, totalRefs, uniqueBlobUrls } from './core/files/url-cache.js'
 import { collectMemory } from './diagnostics/memory.js'
 import { createRowBuilders } from './app/components/message-rows.js'
 import { renderMarkdown } from './render/markdown.js'
@@ -223,7 +224,7 @@ const state = {
   /** 桌面壳的本机文件接口是否可用 */
   localFs: false,
   localFsDir: '',
-  /** 文件 id -> objectURL 缓存（0.8.3 起带数量/字节上限与 LRU 淘汰，见文件缓存函数区） */
+  /** 文件 id -> objectURL 缓存（0.8.3 起带数量/字节上限与 LRU 淘汰，0.8.7 B3 起带 refs，见文件缓存函数区） */
   fileUrls: {},
   /** 文件策略：{ autoSaveMB, fileLibLimitMB } */
   localSettings: parse(read('pod.localSettings'), null) ?? { autoSaveMB: 10, fileLibLimitMB: 0 },
@@ -267,6 +268,10 @@ const state = {
     shrinkCount: 0,
     shrinkRowsLast: 0,
     shrinkReasonLast: '',
+    // B5：安卓新壳流式文件命中/保存计数（诊断页显示，验证是否绕开 Base64 路径）
+    nativeFileUrlHits: 0,
+    nativeStreamSaves: 0,
+    nativeStreamFails: 0,
   },
 }
 
@@ -528,6 +533,19 @@ function nativeFs() {
 }
 
 /**
+ * B5：安卓新壳的流式文件 API（fileUrl / hasFile / saveFileFromUrl）。
+ * 旧壳与网页版没有这些方法，返回 null，调用方继续走原 base64/IndexedDB 路径。
+ */
+function nativeStreamFs() {
+  const native = nativeFs()
+  if (!native) return null
+  if (typeof native.fileUrl !== 'function') return null
+  if (typeof native.hasFile !== 'function') return null
+  if (typeof native.saveFileFromUrl !== 'function') return null
+  return native
+}
+
+/**
  * 调原生通知桥，兼容"三参数"和"两参数"两代壳。
  *
  * Android 的 JavascriptInterface 是按**方法名 + 参数个数**匹配的：
@@ -640,34 +658,77 @@ function openFileDb() {
   })
 }
 
-// ── 文件 objectURL 缓存（0.8.3 / 内存优化 A1）──────────────
+// ── 文件 objectURL 缓存（0.8.3 / 内存优化 A1 → 0.8.7 / B3 引用计数）──
 //
-// state.fileUrls: id -> { id, url, size, usedAt }
+// state.fileUrls: id -> { id, url, size, usedAt, refs }
 // 背景：objectURL 会把 Blob 锁在内存里；旧实现只增不减（只有清空文件库才 revoke），
-// 图片多的会话会持续涨。现在加数量/字节上限（LRU 淘汰 + revoke），并用"当前文档里
-// 仍被 img/audio/video 引用的 URL"做 pinned 保护、最近 30 秒用过的给空闲保护期，
-// 避免刚显示/正在加载的图被 revoke 后裂图。
+// 图片多的会话会持续涨。A1 先加数量/字节上限（LRU 淘汰 + revoke），并用"当前文档里
+// 仍被 img/audio/video 引用的 URL"做 pinned 保护、最近 30 秒用过的给空闲保护期；
+// B3 再加引用计数 refs：
+//   · ChatView 在行节点进入/离开 DOM 时回调 onRowMount / onRowUnmount；
+//   · 这里扫描行内 img/audio/video 的 blob src，按 URL 反查条目做 retain/release；
+//   · refs > 0 的条目连上限淘汰也不碰，refs 归零后延迟到空闲保护期结束再清理；
+//   · B2 的图片/语音是懒加载的（挂载时还没有 blob src），所以媒体 load 之后会再补一次。
 //
 // 调试键（localStorage）：pod.debug.fileUrlMaxCount / pod.debug.fileUrlMaxBytes，0 = 不限制。
 const FILE_URL_MAX_COUNT = parseLimit(read('pod.debug.fileUrlMaxCount'), 24)
 const FILE_URL_MAX_BYTES = parseLimit(read('pod.debug.fileUrlMaxBytes'), 24 * 1024 * 1024)
 /** 最近多少毫秒内用过的 objectURL 不淘汰（保护正在加载/刚显示的图）。 */
 const FILE_URL_IDLE_MS = 30_000
+/** B3：refs 归零的空闲条目低水位；空闲清扫最多保留这么多个最新的空闲条目。 */
+const FILE_URL_LOW_WATER = 8
+/**
+ * B3：引用归零后延迟多久做空闲清扫。
+ * 必须比空闲保护期长一点：刚归零的条目可能还在下载/预览，不能立刻 revoke。
+ */
+const FILE_URL_SWEEP_DELAY_MS = FILE_URL_IDLE_MS + 1_000
 /** id -> 正在解析的 Promise：同一文件并发 resolve 只下载/保存一次。 */
 const fileUrlInflight = new Map()
+/**
+ * B3：行节点 -> 该节点已登记引用的 objectURL 列表。
+ * 用 WeakMap 不拖住已被 chat-view 丢弃的节点；release 只按这里记过的 URL 回退，
+ * 节点被重复 unmount / 被外部改过 src 都不会把别人的计数减掉。
+ */
+const rowFileUrlRefs = new WeakMap()
+/** B3：排队中的空闲清扫定时器（同一时间只排一次）。 */
+let fileUrlSweepTimer = 0
 
 /** 缓存里的全部条目（统计/淘汰用）。 */
 function fileUrlEntries() {
   return Object.values(state.fileUrls)
 }
 
-/** 诊断快照：文件缓存条目数 / 字节数 / 在途请求数。 */
+/** url -> 条目（retain/release 各建一次：缓存最多 24 条，成本可忽略）。 */
+function fileUrlEntryByUrl() {
+  const byUrl = new Map()
+  for (const entry of fileUrlEntries()) byUrl.set(entry.url, entry)
+  return byUrl
+}
+
+/** 从缓存里删掉并 revoke 一条（淘汰/空闲清扫/主动释放共用）。 */
+function revokeFileUrlEntry(entry) {
+  // 同 id 可能已经被新条目替换：只删"还是它"的情况；旧 URL 无论如何都要 revoke
+  if (state.fileUrls[entry.id] === entry) delete state.fileUrls[entry.id]
+  try {
+    URL.revokeObjectURL(entry.url)
+  } catch {
+    // URL 已释放/不是合法 URL：忽略
+  }
+  state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
+}
+
+/** 诊断快照：文件缓存条目数 / 字节数 / 在途请求数 / B3 引用计数。 */
 function fileUrlCacheStats() {
   const entries = fileUrlEntries()
+  let referenced = 0
+  for (const entry of entries) if (refsOf(entry) > 0) referenced += 1
   return {
     cacheEntries: entries.length,
     cacheBytes: cacheBytes(entries),
     inflight: fileUrlInflight.size,
+    // B3：行节点引用总数 / 被引用的条目数（retain/release 是否配对看这两个数）
+    refs: totalRefs(entries),
+    referenced,
   }
 }
 
@@ -682,7 +743,114 @@ function pinnedFileUrls() {
   return [...pinned]
 }
 
-/** 按上限淘汰缓存并 revoke；pinned / 空闲期内的条目不淘汰。 */
+// ── B3：行节点 retain / release ──────────────────────────
+//
+// 行节点里真正会锁 Blob 的只有 img/audio/video 的 blob: src（表情是独立 Blob、不进
+// state.fileUrls）。retain/release 都先扫节点、再按 URL 反查条目，所以：
+//   · 同一个 URL 在一行里出现两次只算一次（uniqueBlobUrls 去重）；
+//   · 同一节点重复 mount 只对新增 URL 计数（WeakMap 里记着已登记的 URL）；
+//   · 重复 unmount / 外部改过 src 也不会误减别人的计数（只减登记过的 URL）。
+
+/** 行节点内的 img/audio/video src 列表（去重与 blob: 过滤交给 uniqueBlobUrls）。 */
+function rowMediaSources(node) {
+  const sources = []
+  if (!node) return sources
+  if (typeof node.querySelectorAll === 'function') {
+    for (const child of node.querySelectorAll('img, audio, video')) {
+      if (child && typeof child.src === 'string' && child.src) sources.push(child.src)
+    }
+  }
+  // 节点自己理论上不是媒体节点（消息行是 div），兜底也扫一次
+  if (typeof node.src === 'string' && node.src) sources.push(node.src)
+  return sources
+}
+
+/**
+ * B3：行节点进入 DOM 时登记引用（幂等，可重复调用）。
+ *
+ * B2 的图片/语音是懒加载的：挂载时节点里还没有 blob src，等媒体 load 之后
+ * ChatView 会再调一次，所以这里按「节点 + 已登记 URL」增量计数。
+ * @returns {number} 本次新增的引用数
+ */
+function retainRowFileUrls(node) {
+  if (!node) return 0
+  const known = rowFileUrlRefs.get(node)
+  const registered = Array.isArray(known) ? known : []
+  const seen = new Set(registered)
+  const byUrl = fileUrlEntryByUrl()
+  const now = Date.now()
+  const added = []
+  for (const url of uniqueBlobUrls(rowMediaSources(node))) {
+    if (seen.has(url)) continue
+    const entry = byUrl.get(url)
+    if (!entry) continue
+    entry.refs = refsOf(entry) + 1
+    entry.usedAt = now
+    seen.add(url)
+    added.push(url)
+  }
+  // 一条都没命中也要登记：release 时据此知道"这个节点没 retain 过"，不去减别人的计数
+  rowFileUrlRefs.set(node, registered.concat(added))
+  return added.length
+}
+
+/**
+ * B3：行节点离开 DOM 时按登记表回退引用；没登记过的节点直接忽略（防重复 release）。
+ *
+ * 释放后刷新 usedAt：归零的条目重新进入空闲保护期，之后由空闲清扫淘汰
+ * （不立即 revoke——它可能正被下载/预览/图片查看器引用）。
+ * @returns {number} 本次回退的条目数
+ */
+function releaseRowFileUrls(node) {
+  if (!node) return 0
+  const registered = rowFileUrlRefs.get(node)
+  if (!registered) return 0
+  rowFileUrlRefs.delete(node)
+  if (!Array.isArray(registered) || registered.length === 0) return 0
+  const byUrl = fileUrlEntryByUrl()
+  const now = Date.now()
+  let released = 0
+  let idle = 0
+  for (const url of registered) {
+    const entry = byUrl.get(url)
+    if (!entry) continue
+    const next = refsOf(entry) - 1
+    entry.refs = next > 0 ? next : 0
+    entry.usedAt = now
+    released += 1
+    if (entry.refs === 0) idle += 1
+  }
+  if (idle > 0) scheduleFileUrlSweep()
+  return released
+}
+
+/**
+ * B3：安排一次延迟空闲清扫（同一时间只排一次）。
+ *
+ * 为什么不立即 revoke：刚归零的条目可能正被下载/预览（也受 idle 保护），
+ * 等过了空闲保护期再释放；期间行被重新挂载 retain 回来就自动跳过。
+ */
+function scheduleFileUrlSweep() {
+  if (fileUrlSweepTimer) return
+  if (fileUrlEntries().length <= FILE_URL_LOW_WATER) return
+  fileUrlSweepTimer = setTimeout(() => {
+    fileUrlSweepTimer = 0
+    releaseIdleFileUrls()
+  }, FILE_URL_SWEEP_DELAY_MS)
+}
+
+/** B3：空闲清扫——refs 归零且过了保护期的条目释放到低水位以内（不受数量/字节上限约束）。 */
+function releaseIdleFileUrls() {
+  const plan = planIdleRelease(fileUrlEntries(), {
+    pinned: pinnedFileUrls(),
+    idleMs: FILE_URL_IDLE_MS,
+    lowWater: FILE_URL_LOW_WATER,
+    now: Date.now(),
+  })
+  for (const entry of plan.released) revokeFileUrlEntry(entry)
+}
+
+/** 按上限淘汰缓存并 revoke；pinned / 行引用中（refs>0）/ 空闲期内的条目不淘汰。 */
 function evictFileUrls() {
   const plan = planEvictions(fileUrlEntries(), {
     maxCount: FILE_URL_MAX_COUNT,
@@ -691,15 +859,7 @@ function evictFileUrls() {
     idleMs: FILE_URL_IDLE_MS,
     now: Date.now(),
   })
-  for (const entry of plan.evicted) {
-    delete state.fileUrls[entry.id]
-    try {
-      URL.revokeObjectURL(entry.url)
-    } catch {
-      // URL 已释放/不是合法 URL：忽略
-    }
-    state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
-  }
+  for (const entry of plan.evicted) revokeFileUrlEntry(entry)
 }
 
 /** 记一条 objectURL；同 id 的旧 URL 先 revoke，再按上限淘汰。 */
@@ -707,7 +867,10 @@ function rememberFileUrl(id, url, size) {
   const key = String(id ?? '')
   if (!key) return url
   const old = state.fileUrls[key]
-  state.fileUrls[key] = { id: key, url, size: Number(size) || 0, usedAt: Date.now() }
+  // B3：同 id 换新 URL 时把旧条目的引用计数转移过来。旧 DOM 节点还显示旧 URL 的
+  // 极端情况由 pinned（DOM 扫描）兜底，不能因为换 URL 把计数丢了（否则会提前 revoke）。
+  const refs = old ? refsOf(old) : 0
+  state.fileUrls[key] = { id: key, url, size: Number(size) || 0, usedAt: Date.now(), refs }
   if (old && old.url && old.url !== url) {
     try {
       URL.revokeObjectURL(old.url)
@@ -727,31 +890,22 @@ function fileUrlOf(id) {
   return entry.url
 }
 
-/** 主动释放一条缓存（保存/删除等场景），并 revoke。 */
+/**
+ * 主动释放一条缓存（保存/删除等场景），并 revoke。
+ *
+ * B3 的节点登记按 URL 匹配：条目删掉后，之后行节点 unmount 时按同一个 URL 已经反查
+ * 不到条目，自然 no-op，不会去减一个已删除/已被新 URL 替换的条目。
+ */
 function releaseFileUrl(id, reason) {
   const entry = state.fileUrls[id]
   if (!entry) return
-  delete state.fileUrls[id]
-  try {
-    URL.revokeObjectURL(entry.url)
-  } catch {
-    // 同上
-  }
-  state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
+  revokeFileUrlEntry(entry)
   if (reason) state.debug.lastFileUrlRelease = `${reason}:${id}`
 }
 
 /** 清空全部缓存（清空文件库/退出登录时）。 */
 function releaseAllFileUrls(reason) {
-  for (const entry of fileUrlEntries()) {
-    delete state.fileUrls[entry.id]
-    try {
-      URL.revokeObjectURL(entry.url)
-    } catch {
-      // 同上
-    }
-    state.debug.fileUrlEvicted = (Number(state.debug.fileUrlEvicted) || 0) + 1
-  }
+  for (const entry of fileUrlEntries()) revokeFileUrlEntry(entry)
   if (reason) state.debug.lastFileUrlRelease = String(reason)
 }
 
@@ -884,11 +1038,59 @@ async function resolveFileUrl(id, meta, { auto = true } = {}) {
   if (cached) return cached
   const running = fileUrlInflight.get(key)
   if (running) return running
-  const task = (async () => {
+  const native = nativeStreamFs()
+  // B5：新壳已经把文件流式落盘时，直接用同源 /files/<id> 地址（WebViewAssetLoader），
+  // 不再 readFile → Base64 → Blob → objectURL。
+  if (native) {
     try {
-      const saved = await getClientFile(key).catch(() => null)
-      if (saved?.blob) {
-        return rememberFileUrl(key, URL.createObjectURL(saved.blob), saved.blob.size ?? saved.size)
+      if (native.hasFile(key)) {
+        const url = String(native.fileUrl(key) || '')
+        if (url) {
+          state.debug.nativeFileUrlHits = (Number(state.debug.nativeFileUrlHits) || 0) + 1
+          return url
+        }
+      }
+    } catch {
+      // 旧壳/桥异常：继续走下面的回退路径
+    }
+  }
+  const task = (async () => {
+    // B5：新壳下优先流式下载进 FileStore，JS 侧不持有整份 Blob/Base64。
+    // auto=true 只自动缓存 <= autoSaveLimit 的小文件（maxBytes 让壳中途中止）；
+    // 大文件仍回退临时 objectURL；auto=false（用户点击下载）不限大小。
+    if (native) {
+      const limit = autoSaveLimit()
+      const allowAutoSave = auto && limit > 0
+      if (!auto || allowAutoSave) {
+        try {
+          const saved = native.saveFileFromUrl(
+            key,
+            meta?.name ?? '',
+            meta?.mime ?? '',
+            `${state.server}/files/${encodeURIComponent(key)}?token=${encodeURIComponent(state.token)}`,
+            allowAutoSave ? limit : 0,
+          )
+          if (saved >= 0) {
+            const url = String(native.fileUrl(key) || '')
+            if (url) {
+              state.debug.nativeStreamSaves = (Number(state.debug.nativeStreamSaves) || 0) + 1
+              return url
+            }
+          } else {
+            state.debug.nativeStreamFails = (Number(state.debug.nativeStreamFails) || 0) + 1
+          }
+        } catch {
+          state.debug.nativeStreamFails = (Number(state.debug.nativeStreamFails) || 0) + 1
+        }
+      }
+    }
+    try {
+      // 旧壳才走本地 base64 读回；新壳 hasFile 为 false 时再 readFile 只会白读一遍
+      if (!native) {
+        const saved = await getClientFile(key).catch(() => null)
+        if (saved?.blob) {
+          return rememberFileUrl(key, URL.createObjectURL(saved.blob), saved.blob.size ?? saved.size)
+        }
       }
       const res = await fetch(`${state.server}/files/${encodeURIComponent(key)}?token=${encodeURIComponent(state.token)}`)
       if (!res.ok) return null
@@ -5208,6 +5410,10 @@ function chatViewContext() {
     buildEmptyRow: rowBuilders.buildEmptyRow,
     // B2：图片懒加载观察者的清理钩子（行卸载/替换时取消未加载图片的观察）
     releaseLazyImages: rowBuilders.releaseLazyImages,
+    // B3：行节点进入/离开 DOM 时维护文件 objectURL 引用计数。
+    // 媒体 load 之后 ChatView 会再补一次 onRowMount（B2 懒加载的图挂载后才拿到 blob src）。
+    onRowMount: (node) => { retainRowFileUrls(node) },
+    onRowUnmount: (node) => { releaseRowFileUrls(node) },
     renderStickerPanel,
     setStatus,
     state,
@@ -7161,6 +7367,17 @@ function renderSettingsAbout() {
         `Markdown 渲染：${state.debug.mdEnabled ? '开' : '关'}（上限 ${state.debug.mdLimit} 字）`),
       // 0.8.3 批次 0：内存诊断一行（JS 堆/DOM/挂载行/文件缓存/表情/图片/消息/背景）
       makeNode('div', { class: 'hint' }, collectMemory(collectMemorySnapshot()).line),
+      // B3：文件 objectURL 引用计数（行节点 retain/release 是否配对；只增不减说明有泄漏）
+      makeNode('div', { class: 'hint' }, (() => {
+        const stats = fileUrlCacheStats()
+        return `文件引用：${stats.referenced} 个条目被行引用（refs 合计 ${stats.refs}）`
+          + ` · 已 revoke ${Number(state.debug.fileUrlEvicted) || 0} 个`
+      })()),
+      // B5：安卓新壳流式文件（fileUrl/hasFile/saveFileFromUrl）是否命中，及失败回退次数
+      makeNode('div', { class: 'hint' },
+        `原生文件：同源命中 ${Number(state.debug.nativeFileUrlHits) || 0} 次`
+        + ` · 流式保存 ${Number(state.debug.nativeStreamSaves) || 0} 次`
+        + ` · 失败回退 ${Number(state.debug.nativeStreamFails) || 0} 次`),
       // 0.8.4 B1 调试：DOM 行上限切换（真机 A/B 归因用；写入后滚动一次即按新上限裁剪）
       makeNode('div', { class: 'hint' }, (() => {
         const raw = read('pod.debug.maxRows')
@@ -7195,6 +7412,27 @@ function renderSettingsAbout() {
         `空闲收缩：${Number(state.debug.shrinkCount) || 0} 次`
         + ` · 最近卸载 ${Number(state.debug.shrinkRowsLast) || 0} 行`
         + (state.debug.shrinkReasonLast ? `（${state.debug.shrinkReasonLast}）` : '')),
+      // B6：content-visibility 实验开关（默认关；真机 A/B 时再开，观察滚动抖动与 PSS Graphics）
+      makeNode('div', { class: 'hint' },
+        `content-visibility 实验：${parseContentVisibility(read(CONTENT_VISIBILITY_DEBUG_KEY)) ? '开' : '关'}`),
+      makeNode('div', { class: 'actions' },
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            write(CONTENT_VISIBILITY_DEBUG_KEY, '1')
+            applyContentVisibility(document.documentElement, true)
+            setStatus('content-visibility 已开启（回聊天页滚动验证）')
+          },
+        }, '开实验'),
+        makeNode('button', {
+          class: 'btn',
+          onclick: () => {
+            write(CONTENT_VISIBILITY_DEBUG_KEY, '0')
+            applyContentVisibility(document.documentElement, false)
+            setStatus('content-visibility 已关闭')
+          },
+        }, '关实验'),
+      ),
       state.debug?.lastError
         ? makeNode('div', { class: 'hint' }, `最后一次错误：${state.debug.lastError}`)
         : null,
@@ -7243,7 +7481,11 @@ window.__podOpenChat = (chatId) => {
 
 // 真机内存诊断入口（0.8.3 批次 0）：控制台执行 __podMem() 拿结构化数据；
 // __podMem().line 是一行摘要（与设置 → 关于 → 诊断页显示同一串）。
-window.__podMem = () => collectMemory(collectMemorySnapshot())
+// B3：结构化数据里并进文件引用计数细项（line 摘要格式不变，诊断页照旧）。
+window.__podMem = () => {
+  const report = collectMemory(collectMemorySnapshot())
+  return { ...report, files: { ...report.files, ...fileUrlCacheStats() } }
+}
 
 // ── 事件与启动 ────────────────────────────────────────
 el.tabs.addEventListener('click', (event) => {
@@ -7372,6 +7614,9 @@ window.addEventListener('securitypolicyviolation', (event) => {
 })
 
 applyChatBackground()
+// B6：content-visibility 实验默认关；pod.debug.contentVisibility=1 时给 <html> 加 .mem-cv。
+// contain-intrinsic-size 是估值，可能影响 scrollHeight/贴底判定，所以只做开关不做默认。
+applyContentVisibility(document.documentElement, parseContentVisibility(read(CONTENT_VISIBILITY_DEBUG_KEY)))
 // 先探测本机文件接口，再决定存储去向（桌面壳有 /local/*，网页版没有）
 void probeLocalFs().then(() => {
   render()

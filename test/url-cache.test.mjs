@@ -170,6 +170,86 @@ test('parseLimit：合法非负数字取整，缺失/非法回退，0 是合法�
   assert.equal(parseLimit('24', 0), 24)
 })
 
+/** 造一个带引用计数的条目（B3）：url 仍是 blob:<id>，refs 显式给。 */
+const refEntry = (id, usedAt, size, refs) => ({ ...entry(id, usedAt, size), refs })
+
+test('B3 有引用不淘汰：refs > 0 的条目即使最旧、远超数量/字节上限也保留', () => {
+  const list = [
+    refEntry('busy-old', 10, 500, 2),
+    entry('idle-mid', 30, 100),
+    entry('idle-new', 40, 100),
+  ]
+  const plan = planEvictions(list, opts({ maxCount: 1, maxBytes: 50 }))
+  // busy-old 有行引用：优先于 LRU，也优先于上限；其余两点按 usedAt 从旧到新淘汰
+  assert.deepEqual(idList(plan.evicted), ['idle-mid', 'idle-new'])
+  assert.deepEqual(idList(plan.kept), ['busy-old'])
+  // 受保护条目太多导致够不到上限时也不强求：引用中的那个绝不能被淘汰
+  assert.equal(plan.bytes, 500)
+})
+
+test('B3 引用归零可淘汰：refs: 0 与缺省同义，按普通 LRU 候选处理', () => {
+  const list = [refEntry('a', 10, 50, 0), refEntry('b', 20, 50, 0), entry('c', 30, 50)]
+  const plan = planEvictions(list, opts({ maxCount: 2 }))
+  assert.deepEqual(idList(plan.evicted), ['a'])
+  assert.deepEqual(idList(plan.kept), ['b', 'c'])
+  // 引用刚归零（refs:0）但仍在 idle 保护期内的条目：依旧不淘汰（保护叠加，不互斥）
+  const fresh = [refEntry('just-released', 9_900, 50, 0), entry('cold', 8_000, 50)]
+  const freshPlan = planEvictions(fresh, opts({ maxCount: 1, idleMs: 500, now: 10_000 }))
+  assert.deepEqual(idList(freshPlan.evicted), ['cold'])
+  assert.deepEqual(idList(freshPlan.kept), ['just-released'])
+})
+
+test('B3 引用数按整数算：refs 小数向下取整，1 和 100 一样受保护', () => {
+  const list = [refEntry('one', 10, 10, 1), refEntry('hundred', 20, 10, 100), entry('free', 30, 10)]
+  const plan = planEvictions(list, opts({ maxCount: 1 }))
+  assert.deepEqual(idList(plan.evicted), ['free'])
+  assert.deepEqual(idList(plan.kept), ['one', 'hundred'])
+  // 0.9 向下取整是 0：不算引用，可淘汰
+  const rounded = [refEntry('fraction', 10, 10, 0.9), entry('free', 20, 10)]
+  const roundedPlan = planEvictions(rounded, opts({ maxCount: 1 }))
+  assert.deepEqual(idList(roundedPlan.evicted), ['fraction'])
+  assert.deepEqual(idList(roundedPlan.kept), ['free'])
+})
+
+test('B3 pinned 优先于引用计数：两者都保护，只有完全没人引用的才淘汰', () => {
+  const list = [
+    refEntry('pinned-and-ref', 10, 100, 1),
+    entry('pinned-only', 15, 100),
+    refEntry('ref-only', 20, 100, 1),
+    entry('free', 30, 100),
+  ]
+  const plan = planEvictions(list, opts({ maxCount: 1, pinned: ['blob:pinned-and-ref', 'pinned-only'] }))
+  assert.deepEqual(idList(plan.evicted), ['free'])
+  assert.deepEqual(idList(plan.kept), ['pinned-and-ref', 'pinned-only', 'ref-only'])
+})
+
+test('B3 refs 非法按 0：NaN/负数/Infinity 一律当无引用，可正常淘汰', () => {
+  const list = [
+    refEntry('nan', 5, 10, Number.NaN),
+    refEntry('negative', 10, 10, -3),
+    refEntry('infinity', 15, 10, Number.POSITIVE_INFINITY),
+    refEntry('zero', 20, 10, 0),
+    entry('plain', 25, 10),
+  ]
+  const plan = planEvictions(list, opts({ maxCount: 1 }))
+  // usedAt 正常的按从旧到新淘汰；四个「非法 refs」都当 0，不被保护
+  assert.deepEqual(idList(plan.evicted), ['nan', 'negative', 'infinity', 'zero'])
+  assert.deepEqual(idList(plan.kept), ['plain'])
+  assert.equal(plan.bytes, 10)
+  // 反过来说：非数字的坏 refs 也不会把 protected 判定搞崩——按 0 处理
+  const stringRefs = [refEntry('string-refs', 5, 10, 'abc'), entry('plain', 25, 10)]
+  const stringPlan = planEvictions(stringRefs, opts({ maxCount: 1 }))
+  assert.deepEqual(idList(stringPlan.evicted), ['string-refs'])
+  assert.deepEqual(idList(stringPlan.kept), ['plain'])
+})
+
+test('B3 引用中的条目不会出现在淘汰计划里，也不影响 kept 原对象引用', () => {
+  const list = [refEntry('busy', 10, 100, 3), entry('a', 20, 100), entry('b', 30, 100)]
+  const plan = planEvictions(list, opts({ maxCount: 1 }))
+  assert.equal(plan.kept[0], list[0])
+  assert.deepEqual(idList(plan.evicted), ['a', 'b'])
+})
+
 test('纯函数：不修改入参数组/对象/选项，kept/evicted 保持原对象引用', () => {
   const list = [entry('a', 1, 100), entry('b', 20, 100), entry('c', 30, 100)]
   const snapshot = structuredClone(list)
@@ -190,3 +270,4 @@ test('纯函数：不修改入参数组/对象/选项，kept/evicted 保持原�
   assert.equal(plan.kept[0], list[0])
   assert.equal(plan.kept[1], list[2])
 })
+

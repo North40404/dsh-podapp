@@ -2729,3 +2729,9 @@ button.attach-download:hover {
   gap: 8px;
   margin-top: 14px;
 }
+
+/* B6：content-visibility 实验，默认关；root 在 <html> 上加 .mem-cv 才生效 */
+.mem-cv .chat-list > .msg-row {
+  content-visibility: auto;
+  contain-intrinsic-size: 88px;
+}

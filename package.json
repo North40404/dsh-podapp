@@ -1,7 +1,7 @@
 {
   "name": "pod-app-web",
   "private": true,
-  "version": "0.9.0",
+  "version": "0.9.1",
   "type": "module",
   "description": "Pod App 客户端界面（TypeScript 源码在 src/，构建产物在 web/build/）",
   "scripts": {

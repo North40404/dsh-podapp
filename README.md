@@ -26,7 +26,7 @@ dsh-podbridge（DSH 插件，出站桥接）
 App **不直连 DSH，也不直连桥接**：所有请求都发给中继，中继按 `chatId → 账号 → 桥接连接` 路由。
 桥接反向连中继，所以手机在任何网络下只要有中继地址就能用。
 
-当前版本 **0.9.0**（安卓 `versionCode 31`；0.9.0 = 网盘：底部第 5 个 tab、按账号 1 GB 盘、自建文件夹、本地文件上传/分享到会话、聊天附件「保存到网盘」（服务端复制）、「网盘文件」picker 按需加载；中继协议 3 + SQLite；群文件功能移除。0.8.6 = B4 收缩已挂载行）。
+当前版本 **0.9.1**（安卓 `versionCode 32`；0.9.1 = 内存优化 B3 引用计数 LRU、B5 安卓流式文件（Base64→同源 URL，含 Range）、B6 content-visibility 实验开关；0.9.0 = 网盘：5 tab、按账号 1 GB 盘、自建文件夹、聊天附件「保存到网盘」（服务端复制）、「网盘文件」picker 按需加载、协议 3 + SQLite、群文件移除；0.8.6 = B4 收缩已挂载行）。
 
 ---
 
@@ -54,7 +54,7 @@ App **不直连 DSH，也不直连桥接**：所有请求都发给中继，中�
 | **附件预览**：`.md` / `.markdown` / `.txt`（2 MB 内）点卡片本体在应用内预览；右侧圆形按钮单独下载 | ✅ |
 | **外链**：Markdown 里的链接交给系统浏览器打开（网页端复制链接提示） | ✅ |
 | **内容安全策略**：页面级 CSP（`script-src 'self'`、脚本属性 `'none'`，connect/img 按 `http:`/`https:` 放行自建中继）；无 eval/new Function；设置 → 关于 → 诊断显示 CSP 违规计数 | ✅ |
-| **内存诊断与文件缓存上限**：诊断页显示 JS 堆 / DOM 节点 / 挂载行 / 文件缓存 / 表情 / 图片 / 消息数 / 背景图大小，控制台 `__podMem()` 拿结构化数据；文件 objectURL 缓存按 24 个 / 24MB LRU 淘汰并 revoke（`pod.debug.fileUrlMaxCount` / `pod.debug.fileUrlMaxBytes` 可调，0 = 不限） | ✅ |
+| **内存诊断与文件缓存上限**：诊断页显示 JS 堆 / DOM 节点 / 挂载行 / 文件缓存 / 表情 / 图片 / 消息数 / 背景图大小，控制台 `__podMem()` 拿结构化数据；文件 objectURL 缓存按 24 个 / 24MB LRU 淘汰并 revoke（`pod.debug.fileUrlMaxCount` / `pod.debug.fileUrlMaxBytes` 可调，0 = 不限）。**0.9.1**：B3 行节点引用计数（`refs>0` 不淘汰、归零后延迟清扫；诊断页「文件引用」）、B5 安卓壳 `/files/` 同源流式（`fileUrl`/`hasFile`/`saveFileFromUrl`，含 Range；诊断页「原生文件」计数）、B6 `pod.debug.contentVisibility=1` 的 content-visibility 实验开关 | ✅ |
 
 **还没有**：跨账号加群（邀请+同意）、群公告/投票、已读回执、离线推送。
 
@@ -117,7 +117,7 @@ node scripts/serve.mjs   # 浏览器预览：http://127.0.0.1:8899
 
 **开发工作流**：改 `src/` 源码 → 重新构建 → 预览或打壳。三端壳的构建脚本（`shell-windows/build-portable.mjs`、`shell-android/build-apk.mjs`）会自动先构建并校验构建戳（`srcHash`），源码与产物不一致就直接失败，不会把旧 JS 打进安装包。
 
-**测试**：`npm test`（内部先构建，再逐文件跑 `node:test`；当前 21 个测试文件、298 例）。本机沙箱下不要直接 `node --test test/` 跑整目录（会 EPERM）。
+**测试**：`npm test`（内部先构建，再逐文件跑 `node:test`；当前 23 个测试文件、326 例）。本机沙箱下不要直接 `node --test test/` 跑整目录（会 EPERM）。
 
 ---
 

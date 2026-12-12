@@ -20,6 +20,9 @@
  *   nodeKey(message)                      消息节点 key（乐观消息用 clientMsgId，服务端消息用 seq）
  *   buildRow(message, { contact, display })  消息行节点（message-rows.mjs 的 buildMessageRow）
  *   buildTypingRow(contact, display) / buildEmptyRow()
+ *   releaseLazyImages(node)               可选：行卸载时取消图片懒加载观察（B2）
+ *   onRowMount(node) / onRowUnmount(node) 可选：行节点进入/离开 DOM 时通知 app（B3 objectURL 引用计数）；
+ *                                         onRowMount 可重复调用（媒体懒加载完成后再补一次）
  *   renderStickerPanel()                  表情面板节点（app.js 现有函数）
  *   getContact() / getDisplay(contact)    可选：读当前会话/显示开关
  *   getVoiceState()                       可选：读录音状态快照 { recording, busy }
@@ -133,6 +136,28 @@ export function createChatView(ctx) {
       deps.releaseLazyImages(node)
     } catch {
       // 清理失败不影响卸载行
+    }
+  }
+  /**
+   * B3：行节点进入 DOM 时通知 app 维护 objectURL 引用计数（未注入时 no-op）。
+   * 可重复调用：B2 懒加载的图片/语音是挂载后才拿到 blob src，`handleListLoad` 会补调一次；
+   * app 侧按节点记录已登记的 URL，重复调用只对新增 URL 计数（不会重复 retain）。
+   */
+  function mountRow(node) {
+    if (!node || typeof deps.onRowMount !== 'function') return
+    try {
+      deps.onRowMount(node)
+    } catch {
+      // 引用计数失败不影响渲染
+    }
+  }
+  /** B3：行节点离开 DOM 时通知 app 回退引用；同一节点重复调用由 app 侧 no-op。 */
+  function unmountRow(node) {
+    if (!node || typeof deps.onRowUnmount !== 'function') return
+    try {
+      deps.onRowUnmount(node)
+    } catch {
+      // 同上
     }
   }
   if (typeof deps.makeNode !== 'function') throw new Error('createChatView: ctx.makeNode 缺失')
@@ -500,6 +525,8 @@ export function createChatView(ctx) {
    */
   function removeRowEntry(entry, side = '') {
     const key = entry.node.dataset ? entry.node.dataset.key : ''
+    // B3：先回退该行的 objectURL 引用，再取消懒加载观察/摘节点
+    unmountRow(entry.node)
     releaseRowImages(entry.node)
     entry.node.remove()
     if (key) rows.delete(key)
@@ -511,6 +538,7 @@ export function createChatView(ctx) {
   /** 清空消息行 + typing + 空状态（只在整个窗口重建/切换会话时用）。 */
   function clearRows() {
     for (const entry of rows.values()) {
+      unmountRow(entry.node)
       releaseRowImages(entry.node)
       entry.node.remove()
     }
@@ -615,10 +643,25 @@ export function createChatView(ctx) {
     updateScrollButton()
   }
 
+  /** 事件目标所在的消息行节点（不在本列表里返回 null）。 */
+  function rowNodeOf(target) {
+    for (let node = target; node && node !== list; node = node.parentNode) {
+      if (node.dataset && node.dataset.key && rows.has(node.dataset.key)) return node
+    }
+    return null
+  }
+
   /** 图片/头像高度是异步才知道的：贴底时补滚一次，史前那种“所有图片都强制滚底”不再需要。 */
   function handleListLoad(event) {
     const target = event.target
-    if (!target || target.tagName !== 'IMG') return
+    if (!target) return
+    // B3：B2 懒加载的图片/语音是挂载后才拿到 blob src，媒体加载完成再补一次引用登记
+    const tag = target.tagName
+    if (tag === 'IMG' || tag === 'AUDIO' || tag === 'VIDEO') {
+      const rowNode = rowNodeOf(target)
+      if (rowNode) mountRow(rowNode)
+    }
+    if (tag !== 'IMG') return
     if (self.stick) scheduleScrollBottom()
     // 图片撑高后“离底距离”会变：刷新按钮（贴底时上面已调度补滚，rAF 里还会再刷一次）
     updateScrollButton()
@@ -770,6 +813,7 @@ export function createChatView(ctx) {
       if (ref) list.insertBefore(node, ref)
       else list.append(node)
       rows.set(key, makeEntry(node, message))
+      mountRow(node)
       added += 1
     }
     if (added > 0) {
@@ -904,6 +948,7 @@ export function createChatView(ctx) {
       const node = makeRow(message)
       list.append(node)
       rows.set(String(keyOf(message)), makeEntry(node, message))
+      mountRow(node)
     }
   }
 
@@ -924,6 +969,7 @@ export function createChatView(ctx) {
     // 1) 删掉已不在目标窗口里的行
     for (const [key, entry] of Array.from(rows.entries())) {
       if (targetKeys.has(key)) continue
+      unmountRow(entry.node)
       releaseRowImages(entry.node)
       entry.node.remove()
       rows.delete(key)
@@ -939,6 +985,7 @@ export function createChatView(ctx) {
         list.insertBefore(node, nextRef)
         entry = makeEntry(node, message)
         rows.set(key, entry)
+        mountRow(node)
       } else {
         if (entry.message !== message) {
           // 复用 updateMessage 的规则：只变发送状态就 patch 状态节点，内容变了才整行换
@@ -975,6 +1022,7 @@ export function createChatView(ctx) {
     if (anchor) list.insertBefore(node, anchor)
     else list.append(node)
     rows.set(key, makeEntry(node, message))
+    mountRow(node)
     self.droppedTopKeys.delete(key)
     self.droppedTailKeys.delete(key)
     trimDomExcess('append')
@@ -1008,6 +1056,7 @@ export function createChatView(ctx) {
     if (ref) list.insertBefore(node, ref)
     else list.append(node)
     rows.set(key, makeEntry(node, message))
+    mountRow(node)
     self.droppedTopKeys.delete(key)
     self.droppedTailKeys.delete(key)
     trimDomExcess('append')
@@ -1067,8 +1116,11 @@ export function createChatView(ctx) {
     }
     const node = makeRow(message)
     if (node.dataset) node.dataset.key = key
+    // B3：先回退旧节点的 objectURL 引用，再换上并登记新节点
+    unmountRow(oldNode)
     releaseRowImages(oldNode)
     list.replaceChild(node, oldNode)
+    mountRow(node)
     entry.node = node
     entry.message = message
     entry.contentSig = nextSignature
@@ -1119,6 +1171,7 @@ export function createChatView(ctx) {
       if (ref) list.insertBefore(node, ref)
       else list.append(node)
       rows.set(key, makeEntry(node, message))
+      mountRow(node)
       self.droppedTopKeys.delete(key)
       self.droppedTailKeys.delete(key)
     }
@@ -1197,6 +1250,7 @@ export function createChatView(ctx) {
       return (key && snapshot.get(key)) || entry.message
     })
     for (const entry of entries) {
+      unmountRow(entry.node)
       releaseRowImages(entry.node)
       entry.node.remove()
     }
@@ -1207,6 +1261,7 @@ export function createChatView(ctx) {
       const node = makeRow(message)
       list.append(node)
       rows.set(String(keyOf(message)), makeEntry(node, message))
+      mountRow(node)
     }
     // typing 行的头像/名字也可能一起变了：藏掉后按当前 display/contact 重新建
     refreshTypingRow()
@@ -1624,6 +1679,9 @@ export function createChatView(ctx) {
   list.addEventListener('scroll', handleScroll, { passive: true })
   // 图片/头像是 load 事件（不冒泡），用 capture 捕获；贴底时才补滚
   list.addEventListener('load', handleListLoad, true)
+  // B3：语音/视频是点播放时才拿到 blob src（B2），loadedmetadata 比 load 早得多，
+  // 在这里补一次引用登记，避免长语音播放期间 objectURL 被当成"没人用"清掉
+  list.addEventListener('loadedmetadata', handleListLoad, true)
 
   input.addEventListener('input', () => {
     if (typeof deps.onDraftInput === 'function') deps.onDraftInput(input.value)

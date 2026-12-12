@@ -17,12 +17,21 @@ import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.webkit.WebViewAssetLoader
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Pod Android shell.
@@ -40,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var files: FileStore
     private lateinit var assetLoader: WebViewAssetLoader
+    /** `/files/<id>` 读取器（B5）：PathHandler 拿不到 Range，Range 请求由 shouldInterceptRequest 直接调它。 */
+    private val fileHandler = FileStorePathHandler()
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     /** 点通知后待执行的跳转：等页面加载完再切到对话页 */
     private var pendingOpenChat = false
@@ -79,6 +90,9 @@ class MainActivity : AppCompatActivity() {
 
         assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            // 同源文件地址（B5）：https://appassets.androidplatform.net/files/<id>
+            // <img>/<audio>/<video> 直接用它，不再 readFile → base64 → Blob → objectURL。
+            .addPathHandler(FILES_PREFIX, fileHandler)
             .build()
 
         webView = WebView(this)
@@ -139,10 +153,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
         webView.webViewClient = object : WebViewClient() {
+            /**
+             * `/files/<id>`（B5）在壳内直接读 FileStore：
+             *  - 只接受 GET，其它方法 405（不落到文件系统）；
+             *  - WebViewAssetLoader.PathHandler.handle(String) 只能拿到 path，拿不到请求头，
+             *    而音视频 seek 依赖 `Range`；这里把请求头里的 Range 传给 handler 的同线程
+             *    `serve(path, rangeHeader)`（shouldInterceptRequest 与 handle 都是同步的 worker 线程调用）。
+             * 其余路径（/assets/）继续交给 WebViewAssetLoader。
+             */
             override fun shouldInterceptRequest(
                 view: WebView,
-                request: android.webkit.WebResourceRequest,
-            ) = assetLoader.shouldInterceptRequest(request.url)
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val url = request.url
+                if (isFilesUrl(url)) {
+                    if (request.method != "GET") return errorResponse(405, "Method Not Allowed")
+                    val range = headerValue(request.requestHeaders, "Range")
+                    return fileHandler.serve(url.path.orEmpty(), range)
+                }
+                return assetLoader.shouldInterceptRequest(url)
+            }
 
             override fun onPageFinished(view: WebView, url: String?) {
                 flushPendingOpenChat()
@@ -265,6 +295,42 @@ class MainActivity : AppCompatActivity() {
             }
         }.getOrElse { "{\"ok\":false}" }
 
+        /**
+         * 同源文件 URL（B5）：`https://appassets.androidplatform.net/files/<id>`。
+         *
+         * JS 侧 feature-detect：`typeof PodShell.fileUrl === 'function'` 才走新路径；
+         * 同一个 id 可以直接塞给 <img>/<audio>/<video> 的 src（CSP 现有 `'self'` 已覆盖），
+         * 不用再 readFile → base64 → Blob → objectURL。
+         *
+         * @return id 非法（不是 [A-Za-z0-9_-]{1,64}）返回空串；其它情况返回 URL
+         *   （文件是否存在请先用 [hasFile] 判断，避免 404）。
+         */
+        @JavascriptInterface
+        fun fileUrl(id: String): String =
+            if (files.isValidId(id)) ASSET_ORIGIN + FILES_PREFIX + id else ""
+
+        /**
+         * 本地是否已有该 id 的完整文件（`.bin` + `.json` 都在）。
+         * JS 用它决定"直接 fileUrl"还是"先 saveFileFromUrl / 回退旧 readFile"。
+         */
+        @JavascriptInterface
+        fun hasFile(id: String): Boolean = runCatching { files.has(id) }.getOrDefault(false)
+
+        /**
+         * 从 http(s) URL 流式下载并落到文件库（B5）。
+         *
+         * 为什么不整读进内存：网盘/聊天附件可能 100MB 级；JS 侧 base64 一次要 ~1.33 倍峰值。
+         * 下载在 JavaBridge 线程上同步执行：**会阻塞 JS**，大文件建议只在"用户明确点击"时调用。
+         *
+         * @param maxBytes > 0 时边下边计数，超过立即中止并返回 -1（如"自动预览只缓存小文件"传 16MB）；
+         *   <= 0 表示不限制（用户明确点击下载）。上限受 Int 返回值约束（< 2GB）。
+         * @return 实际落盘字节数；id/URL 非法、网络/超时/重定向失败、超限、落盘失败均返回 -1
+         *   （异常一律吞掉，不把 Kotlin 异常抛回 JS）。失败不会留下半截文件，也不会破坏同 id 旧文件。
+         */
+        @JavascriptInterface
+        fun saveFileFromUrl(id: String, name: String, mime: String, url: String, maxBytes: Int): Int =
+            runCatching { downloadToStore(id, name, mime, url, maxBytes) }.getOrDefault(-1)
+
         @JavascriptInterface
         fun listFiles(): String = runCatching { files.list() }.getOrElse { "[]" }
 
@@ -322,6 +388,308 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ── B5：/files/<id> 同源读取 + 流式下载 ─────────────────────────────
+
+    /**
+     * `/files/<id>` 的 PathHandler：只读、同源、支持单段 Range。
+     *
+     * 安全边界（方案 §B5 风险项）：
+     *  - id 必须精确匹配 `[A-Za-z0-9_-]{1,64}`（FileStore.isValidId），`..`、`/`、`\`、
+     *    `%2f` 解码后的多级路径都到不了文件系统；
+     *  - 只从 FileStore 的 pod-files 目录取 blob，没有任何写入/删除入口。
+     */
+    private inner class FileStorePathHandler : WebViewAssetLoader.PathHandler {
+
+        /**
+         * PathHandler 只能拿到路径、拿不到请求头，所以经这条路由的请求按"无 Range"处理；
+         * 实际请求由 [MainActivity.shouldInterceptRequest] 调 [serve] 并把 Range 传进来。
+         */
+        override fun handle(path: String): WebResourceResponse? = serve(path, null)
+
+        /**
+         * 处理一个 `/files/<id>` 请求。
+         *
+         * @param path WebViewAssetLoader 1.11 传的是去掉 `/files/` 前缀后的相对路径（如 `abc123`）；
+         *   这里额外容忍带前缀的绝对形态，防止依赖库版本变化后路径语义不同。
+         * @param rangeHeader 请求头 `Range`；null/非法/多段时退化为 200 整份返回。
+         */
+        fun serve(path: String, rangeHeader: String?): WebResourceResponse {
+            val id = fileIdFromPath(path) ?: return errorResponse(404, "Not Found")
+            val blob = files.blob(id) ?: return errorResponse(404, "Not Found")
+            val total = blob.length()
+            val mime = files.mimeOf(id)
+            return when (val outcome = parseRange(rangeHeader, total)) {
+                RangeOutcome.Ignore -> fullResponse(blob, mime, total)
+                RangeOutcome.Unsatisfiable -> errorResponse(
+                    416,
+                    "Range Not Satisfiable",
+                    mapOf("Content-Range" to "bytes */$total"),
+                )
+                is RangeOutcome.Bytes -> partialResponse(blob, mime, total, outcome.start, outcome.end)
+            }
+        }
+
+        /** 200：整份返回。`Accept-Ranges: bytes` 让 Chromium 之后对音视频发 Range 请求。 */
+        private fun fullResponse(blob: File, mime: String, total: Long): WebResourceResponse {
+            val headers = linkedMapOf(
+                "Content-Length" to total.toString(),
+                "Accept-Ranges" to "bytes",
+                "Cache-Control" to "no-cache",
+            )
+            return try {
+                WebResourceResponse(mime, null, 200, "OK", headers, FileInputStream(blob))
+            } catch (error: Exception) {
+                errorResponse(500, "Internal Server Error")
+            }
+        }
+
+        /** 206：只吐请求的那一段。body 长度必须等于 Content-Length，否则 Chromium 会判定响应损坏。 */
+        private fun partialResponse(
+            blob: File,
+            mime: String,
+            total: Long,
+            start: Long,
+            end: Long,
+        ): WebResourceResponse {
+            val length = end - start + 1
+            val headers = linkedMapOf(
+                "Content-Length" to length.toString(),
+                "Content-Range" to "bytes $start-$end/$total",
+                "Accept-Ranges" to "bytes",
+                "Cache-Control" to "no-cache",
+            )
+            return try {
+                WebResourceResponse(
+                    mime,
+                    null,
+                    206,
+                    "Partial Content",
+                    headers,
+                    openRangeStream(blob, start, length),
+                )
+            } catch (error: Exception) {
+                errorResponse(500, "Internal Server Error")
+            }
+        }
+
+        /**
+         * 用 FileInputStream.skip 定位（seek，不读数据），再包一层只读 [length] 字节的限流流。
+         * 大文件不会整份进内存。
+         */
+        private fun openRangeStream(blob: File, start: Long, length: Long): InputStream {
+            val input = FileInputStream(blob)
+            try {
+                var skipped = 0L
+                while (skipped < start) {
+                    val step = input.skip(start - skipped)
+                    if (step > 0) {
+                        skipped += step
+                    } else {
+                        // skip 遇到 0（个别文件系统/超大偏移）时退回逐字节读，保证定位准确。
+                        if (input.read() < 0) throw IOException("unexpected end of file")
+                        skipped += 1
+                    }
+                }
+            } catch (error: Exception) {
+                runCatching { input.close() }
+                throw error
+            }
+            return LimitedInputStream(input, length)
+        }
+    }
+
+    /**
+     * `/files/<id>` 的 id 解析 + 路径穿越防护。
+     *
+     * WebViewAssetLoader 已保证 URL 以 `/files/` 开头；id 仍必须精确匹配
+     * `[A-Za-z0-9_-]{1,64}`，所以不存在 `..` / 多级路径 / 编码斜杠的生存空间。
+     */
+    private fun fileIdFromPath(path: String): String? {
+        val suffix = when {
+            path.startsWith(FILES_PREFIX) -> path.substring(FILES_PREFIX.length)
+            path.startsWith("/") -> path.substring(1)
+            else -> path
+        }
+        return suffix.takeIf { files.isValidId(it) }
+    }
+
+    /** 判断是否为本壳自己的 `/files/<id>` 虚拟地址（只认 https + 虚拟域名）。 */
+    private fun isFilesUrl(url: Uri): Boolean =
+        "https".equals(url.scheme, ignoreCase = true) &&
+            ASSET_HOST.equals(url.host, ignoreCase = true) &&
+            url.path?.startsWith(FILES_PREFIX) == true
+
+    /** 请求头名大小写不敏感地取值（Chromium 有的版本给 "Range"，有的给 "range"）。 */
+    private fun headerValue(headers: Map<String, String>, name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+    /** 空 body 错误响应；WebResourceResponse 的 6 参构造从 API 21 起可用（minSdk 26）。 */
+    private fun errorResponse(
+        statusCode: Int,
+        reasonPhrase: String,
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): WebResourceResponse {
+        val headers = linkedMapOf("Content-Length" to "0", "Cache-Control" to "no-store")
+        headers.putAll(extraHeaders)
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            statusCode,
+            reasonPhrase,
+            headers,
+            ByteArrayInputStream(ByteArray(0)),
+        )
+    }
+
+    /**
+     * 解析**单段** Range（RFC 7233）。
+     *
+     * 支持 `bytes=0-499` / `bytes=500-` / `bytes=-500` 三种形态；
+     * 多段（含逗号）、语法错误一律按 [RangeOutcome.Ignore] 返回 200 整份——
+     * 半吊子实现 multipart/byteranges 比"不支持 Range"更危险。
+     */
+    private fun parseRange(header: String?, total: Long): RangeOutcome {
+        if (header == null) return RangeOutcome.Ignore
+        val value = header.trim()
+        if (value.isEmpty()) return RangeOutcome.Ignore
+        if (!value.startsWith("bytes=", ignoreCase = true)) return RangeOutcome.Ignore
+        val spec = value.substring(6).trim()
+        if (spec.isEmpty() || spec.contains(',')) return RangeOutcome.Ignore
+        // 空文件被要求 Range：按 RFC 返回 416（Content-Range: bytes */0）
+        if (total <= 0) return RangeOutcome.Unsatisfiable
+        val dash = spec.indexOf('-')
+        if (dash < 0) return RangeOutcome.Ignore
+        val startText = spec.substring(0, dash).trim()
+        val endText = spec.substring(dash + 1).trim()
+        if (startText.isEmpty()) {
+            // bytes=-N：最后 N 字节
+            val suffix = endText.toLongOrNull() ?: return RangeOutcome.Ignore
+            if (suffix <= 0) return RangeOutcome.Unsatisfiable
+            val start = if (suffix >= total) 0L else total - suffix
+            return RangeOutcome.Bytes(start, total - 1)
+        }
+        val start = startText.toLongOrNull() ?: return RangeOutcome.Ignore
+        if (start < 0 || start >= total) return RangeOutcome.Unsatisfiable
+        val end = if (endText.isEmpty()) {
+            total - 1
+        } else {
+            endText.toLongOrNull() ?: return RangeOutcome.Ignore
+        }
+        if (end < start) return RangeOutcome.Ignore
+        return RangeOutcome.Bytes(start, minOf(end, total - 1))
+    }
+
+    /** 单段 Range 解析结果；[Ignore] 表示按无 Range 处理（200）。 */
+    private sealed class RangeOutcome {
+        object Ignore : RangeOutcome()
+        object Unsatisfiable : RangeOutcome()
+        class Bytes(val start: Long, val end: Long) : RangeOutcome()
+    }
+
+    /**
+     * 只吐 [limit] 字节的包装流：Range 响应的 body 必须恰好等于 Content-Length，
+     * 不能把文件剩余部分也写出去（否则 Chromium 会判定响应损坏/卡住）。
+     */
+    private class LimitedInputStream(
+        private val inner: InputStream,
+        private var remaining: Long,
+    ) : InputStream() {
+        override fun read(): Int {
+            if (remaining <= 0) return -1
+            val value = inner.read()
+            if (value >= 0) remaining -= 1
+            return value
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, count: Int): Int {
+            if (count == 0) return 0
+            if (remaining <= 0) return -1
+            val toRead = minOf(count.toLong(), remaining).toInt()
+            if (toRead <= 0) return -1
+            val read = inner.read(buffer, offset, toRead)
+            if (read > 0) remaining -= read
+            return read
+        }
+
+        override fun close() {
+            runCatching { inner.close() }
+        }
+    }
+
+    /**
+     * `saveFileFromUrl` 的实体：在壳内用 HttpURLConnection 流式落盘（B5）。
+     *
+     * - 只允许 http/https；手动跟随最多 [MAX_DOWNLOAD_REDIRECTS] 次重定向（支持 http↔https）；
+     * - 连接/读取超时各 15s；
+     * - [maxBytes] > 0 时先看 `Content-Length`（声明超限直接拒绝），再边写边计数；
+     * - 失败返回 -1，`.part` 由 FileStore 清掉，同 id 旧文件不受影响。
+     */
+    private fun downloadToStore(id: String, name: String, mime: String, url: String, maxBytes: Int): Int {
+        if (!files.isValidId(id)) return -1
+        var current = url.trim()
+        if (current.isEmpty()) return -1
+        var redirects = 0
+        while (redirects <= MAX_DOWNLOAD_REDIRECTS) {
+            val connection = openHttpConnection(current) ?: return -1
+            var input: InputStream? = null
+            try {
+                val code = connection.responseCode
+                if (code in 300..399) {
+                    val location = connection.getHeaderField("Location")
+                    if (location.isNullOrBlank()) return -1
+                    current = resolveLocation(current, location) ?: return -1
+                    redirects += 1
+                    continue
+                }
+                if (code !in 200..299) return -1
+                if (maxBytes > 0 && connection.contentLengthLong > maxBytes) return -1
+                input = connection.inputStream ?: return -1
+                val type = effectiveMime(mime, connection.contentType)
+                return files.saveStream(id, name, type, input, maxBytes.toLong())
+            } catch (error: Exception) {
+                return -1
+            } finally {
+                runCatching { input?.close() }
+                runCatching { connection.disconnect() }
+            }
+        }
+        return -1
+    }
+
+    /** 建 HttpURLConnection；scheme 不是 http/https 返回 null。 */
+    private fun openHttpConnection(raw: String): HttpURLConnection? = try {
+        val scheme = Uri.parse(raw).scheme?.lowercase(java.util.Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            null
+        } else {
+            (URL(raw).openConnection() as? HttpURLConnection)?.apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = DOWNLOAD_TIMEOUT_MS
+                readTimeout = DOWNLOAD_TIMEOUT_MS
+                setRequestProperty("User-Agent", DOWNLOAD_USER_AGENT)
+                setRequestProperty("Accept", "*/*")
+            }
+        }
+    } catch (error: Exception) {
+        null
+    }
+
+    /** 解析重定向 Location（可能是相对地址）；非法 URL 返回 null。 */
+    private fun resolveLocation(base: String, location: String): String? = try {
+        URL(URL(base), location).toString()
+    } catch (error: Exception) {
+        null
+    }
+
+    /** 调用方没给 mime 时退回收到的 Content-Type（去掉 `; charset=...`），最后兜底 octet-stream。 */
+    private fun effectiveMime(declared: String, contentType: String?): String {
+        val declaredTrimmed = declared.trim()
+        if (declaredTrimmed.isNotEmpty()) return declaredTrimmed
+        val header = contentType.orEmpty().substringBefore(';').trim()
+        return if (header.isEmpty()) "application/octet-stream" else header
+    }
+
     private fun postNotification(title: String, body: String, chatId: String) {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -367,5 +735,15 @@ class MainActivity : AppCompatActivity() {
         private const val REQUEST_AUDIO = 1002
         private const val EXTRA_OPEN_CHAT = "open_chat"
         private const val EXTRA_CHAT_ID = "chat_id"
+
+        // B5：WebViewAssetLoader 默认虚拟域名；页面与 /files/ 同源
+        private const val ASSET_HOST = "appassets.androidplatform.net"
+        private const val ASSET_ORIGIN = "https://appassets.androidplatform.net"
+        private const val FILES_PREFIX = "/files/"
+
+        // B5：saveFileFromUrl 的下载参数
+        private const val DOWNLOAD_TIMEOUT_MS = 15_000
+        private const val MAX_DOWNLOAD_REDIRECTS = 5
+        private const val DOWNLOAD_USER_AGENT = "PodAndroidShell"
     }
 }
